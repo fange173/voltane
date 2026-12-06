@@ -275,7 +275,7 @@ export function monthSummary(arr, mk, { partial = false } = {}) {
 
 /* ---------- 详情 ---------- */
 
-export async function openDetail(type, id) {
+export async function openDetail(type, id, { focusSegment = null } = {}) {
   let d;
   try {
     d = await api(type === "expense" ? `/api/expenses/${id}` : `/api/records/${id}`);
@@ -287,7 +287,7 @@ export async function openDetail(type, id) {
   sheet({
     title: type === "expense" ? "费用详情" : d.kind === "fuel" ? "加油详情" : d.kind === "charge" ? "充电详情" : "快照详情",
     render(body, ctx) {
-      body.innerHTML = String(detailHtml(d, v));
+      body.innerHTML = String(detailHtml(d, v, focusSegment));
       const btns = [];
       if (d.status === "in_progress" && d.can_edit) btns.push(`<button class="btn btn-elec grow" data-finish>${icon("check", 18)}结束充电</button>`);
       if (d.can_edit) btns.push(`<button class="btn grow" data-edit>${icon("edit", 18)}编辑</button>`);
@@ -318,12 +318,13 @@ export async function openDetail(type, id) {
           toastError(e);
         }
       });
-      bindSegmentMarks(body, d, v);
+      bindSegmentMarks(body, d, v, focusSegment);
+      $(".seg-card.focused", body)?.scrollIntoView?.({ block: "nearest" });
     },
   });
 }
 
-function detailHtml(d, v) {
+function detailHtml(d, v, focusSegment = null) {
   const cents = d.amount_cents;
   const kv = [];
   const add = (k, val) => val != null && val !== "" && kv.push([k, val]);
@@ -365,11 +366,16 @@ function detailHtml(d, v) {
   }
   add("备注", d.note);
   const who = d.created_by ? html`${avatar(d.created_by, "sm")} ${d.created_by.name} 记录${d.updated_by && d.updated_by.id !== d.created_by.id ? html` · ${d.updated_by.name} 修改过` : ""}` : "";
+  const rawSegs = d.segments || [];
+  const selected = focusSegment && rawSegs.find((s) =>
+    s.start_id === focusSegment.start_id && s.end_id === focusSegment.end_id && s.energy === focusSegment.energy);
+  const segments = focusSegment ? (selected ? [selected] : []) : dedupeSegments(rawSegs);
   return html`
     <div class="detail-hero">${itemIcon(d)}<div class="grow"><div class="detail-title">${itemTitle(d)}</div>
       <div class="tiny muted row">${who}</div></div>
       ${cents != null ? html`<div class="detail-amount num">${money(cents)}</div>` : ""}</div>
-    ${dedupeSegments(d.segments || []).map((s) => segmentCard(s, d, v))}
+    ${focusSegment && !selected ? html`<div class="callout warn" style="margin-top:12px">${raw(icon("warning", 18))}<span>所选分段已变化，请刷新能耗列表后重新选择。</span></div>` : ""}
+    ${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}
     <div class="card" style="margin-top:12px">${kv.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`)}</div>`;
 }
 
@@ -386,17 +392,24 @@ function fmtVal(x, unit) {
   return `${num(x)}${unit === "L" ? "L" : "kWh"}`;
 }
 
-function segmentCard(s, d, v) {
+function segmentCard(s, d, v, { focused = false } = {}) {
   const isComb = s.energy === "combined";
   const unit = s.energy === "fuel" || isComb ? "L" : "kWh";
-  const title = isComb ? "本段综合能耗" : s.energy === "fuel" ? "本段油耗" : s.kind === "idle" ? "本段静置耗电" : "本段电耗";
+  const title = isComb ? "本段综合能耗" : s.energy === "fuel" ? (s.kind === "idle" ? "本段静置耗油" : "本段油耗") : s.kind === "idle" ? (s.drive_part != null ? "本段静置耗电（拆分估算）" : "本段静置耗电") : "本段电耗";
   const uncertain = (s.energy === "fuel" || isComb) && s.amount === 0 ? "油量变化低于油表分辨率" : "误差太大，不显示";
+  const idleSub = s.per_day != null
+    ? `${num(s.days, 1)} 天 · ${num(s.per_day)} ${unit}/天${isComb && s.elec_kwh != null && s.days > 0 ? ` · ${num(s.elec_kwh / s.days)} kWh/天` : ""}`
+    : s.drive_part != null
+      ? (s.days > 0 ? `${num(s.days, 1)} 天 · 拆分估算` : "拆分估算")
+      : s.distance >= 1
+        ? "含行驶里程，整段计静置"
+        : "估算 · 停车时长未知";
   const head = s.status !== "ok"
     ? html`<span class="badge warn">${{ missed: "有漏记，未计算", negative: "数据异常（消耗为负）", incomplete: "期间有汇总补能，不单独计算", uncertain }[s.status] || "无法计算"}</span>`
     : s.kind === "idle"
       ? html`<b class="num seg-big">${num(s.idle_amount ?? s.amount)} <small>${unit}</small></b>
         ${isComb && s.elec_kwh != null ? html`<b class="num seg-big elec-c">${num(s.elec_kwh)} <small>${s.distance < 1 ? "kWh" : "kWh（本段用电）"}</small></b>` : ""}
-        <span class="muted small">${s.per_day != null ? `${num(s.days, 1)} 天 · ${num(s.per_day)} ${unit}/天${isComb && s.elec_kwh != null && s.days > 0 ? ` · ${num(s.elec_kwh / s.days)} kWh/天` : ""}` : "估算 · 停车时长未知"}</span>${unit === "kWh" ? helpTip(IDLE_HELP) : ""}`
+        <span class="muted small">${idleSub}</span>${unit === "kWh" ? helpTip(IDLE_HELP) : ""}`
       : isComb
         ? html`<b class="num seg-big fuel-c">${num(s.per100)} <small>L</small></b><b class="num seg-big elec-c">${s.elec_per100 != null ? num(s.elec_per100) : "–"} <small>kWh</small></b><span class="muted small">/100km</span>`
         : html`<b class="num seg-big ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${num(s.per100)} <small>${unit}/100km</small></b>${qTag(s.quality, s.err100)}`;
@@ -409,7 +422,7 @@ function segmentCard(s, d, v) {
   const canMark = d.can_edit && s.end_id != null;
   // 里程几乎没动的段本来就只算静置，「不计入行驶能耗」对它没有意义
   const pureIdle = s.kind === "idle" && s.distance < 1;
-  return html`<div class="card seg-card ${s.energy}">
+  return html`<div class="card seg-card ${s.energy}${focused ? " focused" : ""}">
     <div class="row between"><span class="card-title">${title}</span><span class="tiny muted">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} · ${km(s.distance)} km</span></div>
     <div class="row wrap seg-head">${head}${s.anomaly ? html`<span class="badge warn">${{ high: "偏高", low: "偏低", parked: "疑似停放耗电", idle_high: "停车耗电偏高" }[s.anomaly]}</span>` : ""}</div>
     ${isComb && s.status === "ok" ? html`<div class="row wrap tiny muted" style="gap:12px">
@@ -424,13 +437,13 @@ function segmentCard(s, d, v) {
   </div>`;
 }
 
-const IDLE_HELP = "停着时掉的电（哨兵、空调、自放电）。标成「哨兵/静置」但这段有行驶里程时，按你平时的行驶电耗估出行驶部分，剩下的才算静置。";
+const IDLE_HELP = "停着时掉的电（哨兵、空调、自放电）。标成「哨兵/静置」且有行驶里程的段，按平时的行驶电耗估算并扣除行驶用电。缺少行驶基线时，整段用电计为静置。";
 
 function exclText(tag) {
   return tag === "idle" ? "行驶部分也不计入「平时行驶能耗」均值（仍计入总能耗与花费）" : "不计入「平时行驶能耗」均值（仍计入总能耗与花费）";
 }
 
-function bindSegmentMarks(body, d, v) {
+function bindSegmentMarks(body, d, v, focusSegment = null) {
   $$(".seg-marks", body).forEach((box) => {
     const send = async (tag, excluded) => {
       const controls = $$("button, input", box);
@@ -440,8 +453,8 @@ function bindSegmentMarks(body, d, v) {
         emit("data-changed");
         const latest = await api(`/api/records/${d.id}`);
         latest.type = "record";
-        body.innerHTML = String(detailHtml(latest, v));
-        bindSegmentMarks(body, latest, v);
+        body.innerHTML = String(detailHtml(latest, v, focusSegment));
+        bindSegmentMarks(body, latest, v, focusSegment);
         toast("已更新这段的标签");
       } catch (e) {
         toastError(e);

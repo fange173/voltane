@@ -61,22 +61,46 @@ export function buildShell() {
   $("#bell").addEventListener("click", () => navigate("/reminders"));
   $("#fab").addEventListener("click", () => openQuickAdd());
   bindFastNav($("#bottom-nav"));
+  bindPrefetch($("#bottom-nav"));
+  bindPrefetch($("#sidebar"));
+  initLiquidGlassNav($("#bottom-nav"));
   window.addEventListener("scroll", () => $("#topbar")?.classList.toggle("scrolled", window.scrollY > 4), { passive: true });
   on("vehicle-changed", refreshChrome);
   built = true;
   refreshChrome();
 }
 
-/** 移动端惯性滚动未结束时，浏览器会吞掉首次 click；在底栏上用轻触判定直接触发切换，并抑制随后的重复 click。 */
+/** 移动端惯性滚动未结束时，浏览器会吞掉首次 click；同时支持在底栏上横向滑动拖拽水滴滑块切换 Tab。 */
 function bindFastNav(nav) {
   let startX = 0;
   let startY = 0;
   let startT = 0;
   let target = null;
+  let dragging = false;
   let lastTouchAct = 0;
+  const ind = $(".nav-ind", nav);
   const clearPress = () => {
     target?.classList.remove("pressing");
     target = null;
+  };
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    ind?.classList.remove("dragging");
+    nav.style.removeProperty("--nav-x");
+  };
+  const activate = (el) => {
+    if (!el) return;
+    if (el.id === "fab") openQuickAdd();
+    else {
+      const href = el.getAttribute("href");
+      if (!href) return;
+      if (href === location.pathname && window.scrollY > 40) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        navigate(href);
+      }
+    }
   };
   nav.addEventListener("touchstart", (e) => {
     if (e.touches.length !== 1) return clearPress();
@@ -90,27 +114,48 @@ function bindFastNav(nav) {
   }, { passive: true });
   nav.addEventListener("touchmove", (e) => {
     if (!target || !e.touches.length) return;
-    if (Math.hypot(e.touches[0].clientX - startX, e.touches[0].clientY - startY) > 12) clearPress();
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+    if (!dragging && Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+      clearPress();
+      return;
+    }
+    if (!dragging && Math.abs(dx) > 10 && Math.abs(dx) >= Math.abs(dy) && ind) {
+      dragging = true;
+      target.classList.remove("pressing");
+      ind.classList.add("dragging");
+    }
+    if (dragging) {
+      const rect = nav.getBoundingClientRect();
+      const slotW = (rect.width - 10) / 5;
+      const relX = Math.max(0, Math.min(rect.width - 10 - slotW, e.touches[0].clientX - rect.left - 5 - slotW / 2));
+      nav.style.setProperty("--nav-x", `${relX.toFixed(1)}px`);
+    }
   }, { passive: true });
-  nav.addEventListener("touchcancel", clearPress, { passive: true });
+  nav.addEventListener("touchcancel", () => {
+    clearPress();
+    endDrag();
+  }, { passive: true });
   nav.addEventListener("touchend", (e) => {
     const el = target;
+    const wasDragging = dragging;
     clearPress();
-    if (!el || !e.changedTouches.length) return;
+    endDrag();
+    if (!e.changedTouches.length) return;
     const t = e.changedTouches[0];
-    if (Date.now() - startT > 350 || Math.hypot(t.clientX - startX, t.clientY - startY) > 12) return;
+    if (wasDragging) {
+      e.preventDefault();
+      lastTouchAct = Date.now();
+      const rect = nav.getBoundingClientRect();
+      const idx = Math.max(0, Math.min(4, Math.floor(((t.clientX - rect.left - 5) / (rect.width - 10)) * 5)));
+      const slot = [...nav.children].filter((c) => !c.classList.contains("nav-ind"))[idx];
+      if (slot && slot.classList.contains("nav-item")) activate(slot);
+      return;
+    }
+    if (!el || Date.now() - startT > 350 || Math.hypot(t.clientX - startX, t.clientY - startY) > 12) return;
     e.preventDefault();
     lastTouchAct = Date.now();
-    if (el.id === "fab") openQuickAdd();
-    else {
-      const href = el.getAttribute("href");
-      if (!href) return;
-      if (href === location.pathname && window.scrollY > 40) {
-        window.scrollTo({ top: 0, behavior: "smooth" });
-      } else {
-        navigate(href);
-      }
-    }
+    activate(el);
   }, { passive: false });
   nav.addEventListener("click", (e) => {
     if (Date.now() - lastTouchAct < 450) {
@@ -118,6 +163,108 @@ function bindFastNav(nav) {
       e.stopImmediatePropagation();
     }
   }, true);
+}
+
+/** 仅在支持 backdrop-filter: url() 的 Chromium 浏览器上，为底栏胶囊生成边缘 SDF 折射滤镜。 */
+function initLiquidGlassNav(nav) {
+  if (!nav || window.matchMedia("(prefers-reduced-transparency: reduce)").matches) return;
+  const ua = navigator.userAgent;
+  const isChromium = /Chrome|Chromium|Edg|OPR/.test(ua) && !/CriOS|FxiOS/.test(ua);
+  if (!isChromium || !CSS.supports("backdrop-filter", "url(#x)")) return;
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  let svg = document.getElementById("voltane-lg-svg");
+  if (!svg) {
+    svg = document.createElementNS(SVG_NS, "svg");
+    svg.id = "voltane-lg-svg";
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "position:fixed;width:0;height:0;pointer-events:none;opacity:0;";
+    svg.innerHTML = `<defs><filter id="voltane-lg-nav" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feImage id="voltane-lg-map" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map"/><feDisplacementMap in="SourceGraphic" in2="map" scale="12" xChannelSelector="R" yChannelSelector="G"/></filter></defs>`;
+    document.body.appendChild(svg);
+  }
+  const feImg = svg.querySelector("#voltane-lg-map");
+  const canvas = document.createElement("canvas");
+  let lastKey = "";
+
+  const updateMap = () => {
+    const rect = nav.getBoundingClientRect();
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (w < 40 || h < 20) return;
+    const key = `${w}x${h}`;
+    if (key === lastKey) return;
+    lastKey = key;
+
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    const img = ctx.createImageData(w, h);
+    const data = img.data;
+    const r = h / 2;
+    const rim = 11;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const cx = Math.max(r, Math.min(w - r, x));
+        const dx = x - cx;
+        const dy = y - r;
+        const distFromCenter = Math.hypot(dx, dy);
+        const edgeDist = Math.max(0, r - distFromCenter);
+        let vx = 128;
+        let vy = 128;
+        if (edgeDist < rim && distFromCenter > 0.001) {
+          const t = 1 - edgeDist / rim;
+          const strength = t * t * 115;
+          vx = Math.round(128 + (dx / distFromCenter) * strength);
+          vy = Math.round(128 + (dy / distFromCenter) * strength);
+        }
+        const idx = (y * w + x) * 4;
+        data[idx] = Math.max(0, Math.min(255, vx));
+        data[idx + 1] = Math.max(0, Math.min(255, vy));
+        data[idx + 2] = 128;
+        data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    feImg.setAttribute("width", String(w));
+    feImg.setAttribute("height", String(h));
+    feImg.setAttribute("href", canvas.toDataURL());
+    nav.classList.add("lg-refract");
+  };
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(updateMap).observe(nav);
+  } else {
+    updateMap();
+  }
+}
+
+const prefetched = new Set();
+const ROUTE_LOADERS = {
+  records: () => import("./records.js"),
+  stats: () => import("./stats.js"),
+  calendar: () => import("./stats.js"),
+  reminders: () => import("./reminders.js"),
+  vehicle: () => import("./vehicles.js"),
+  me: () => import("./me.js"),
+  fab: () => import("./record-form.js"),
+};
+
+function prefetchKey(key) {
+  if (!key || prefetched.has(key) || !ROUTE_LOADERS[key]) return;
+  prefetched.add(key);
+  ROUTE_LOADERS[key]().catch(() => prefetched.delete(key));
+}
+
+function bindPrefetch(container) {
+  if (!container) return;
+  const onHint = (e) => {
+    const el = e.target.closest("[data-nav], #fab, #side-new");
+    if (!el) return;
+    prefetchKey(el.id === "fab" || el.id === "side-new" ? "fab" : el.dataset.nav);
+  };
+  container.addEventListener("pointerdown", onHint, { passive: true });
+  container.addEventListener("mouseenter", onHint, { passive: true, capture: true });
 }
 
 function navItem(n) {
@@ -274,9 +421,9 @@ export async function openQuickAdd() {
   const tiles = [];
   if (v.has_fuel) tiles.push(["fuel", "fuel", "加油", "满到满算油耗"]);
   if (v.has_elec) tiles.push(["charge", "elec", "充电", "支持分两步记"]);
-  const snapshotHint = v.has_fuel && v.has_elec ? "记录里程、油量和电量" : v.has_fuel ? "记录里程和油表读数" : "停车前后记一下电量";
+  const snapshotHint = v.has_fuel && v.has_elec ? "记录里程与油电量" : v.has_fuel ? "记录里程和油表读数" : "停车前后记一下电量";
   tiles.push(["snapshot", "snapshot", "状态快照", snapshotHint]);
-  tiles.push(["expense", "expense", "记费用", "保险、保养、停车、洗车…"]);
+  tiles.push(["expense", "expense", "记费用", "保险、保养、停车等"]);
   sheet({
     title: "记一笔",
     render(body, ctx) {

@@ -32,9 +32,10 @@
 }
 .topbar.scrolled {
   background: var(--glass);
-  backdrop-filter: saturate(1.6) blur(18px);
-  -webkit-backdrop-filter: saturate(1.6) blur(18px);
-  border-bottom-color: var(--line);
+  backdrop-filter: saturate(1.9) blur(20px);
+  -webkit-backdrop-filter: saturate(1.9) blur(20px);
+  border-bottom-color: var(--glass-edge);
+  box-shadow: inset 0 -1px 0 var(--glass-inner);
 }
 .topbar .page-title {
   display: none;
@@ -80,9 +81,11 @@
   height: 40px;
   padding: 0 12px 0 6px;
   border-radius: 20px;
-  background: var(--surface-1);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-1);
+  background: var(--glass-float);
+  backdrop-filter: saturate(1.8) blur(16px);
+  -webkit-backdrop-filter: saturate(1.8) blur(16px);
+  border: 1px solid var(--glass-edge);
+  box-shadow: inset 0 1px 0 var(--glass-hi), var(--shadow-1);
   max-width: calc(100vw - 84px);
   font-weight: 700;
   font-size: 15px;
@@ -95,6 +98,7 @@
   place-items: center;
   color: #fff;
   flex-shrink: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 8px -2px rgba(79, 70, 229, 0.45);
 }
 .vehicle-pill .v-plate {
   font-weight: 500;
@@ -108,14 +112,15 @@
   flex: 1;
 }
 
-/* 底部导航：高质感悬浮磨砂胶囊 */
+/* 底部导航：液态玻璃悬浮胶囊（光学高光环 + 水滴滑块 + Chromium 边缘折射渐进增强） */
 .bottom-fade {
   position: fixed;
   left: 0;
   right: 0;
   bottom: 0;
-  height: calc(var(--nav-h) + var(--safe-b) + 20px);
-  background: linear-gradient(to top, var(--bg) 16%, transparent);
+  height: calc(var(--nav-h) + var(--safe-b));
+  background: linear-gradient(to top, var(--bg) 0%, transparent 72%);
+  opacity: 0.45;
   pointer-events: none;
   z-index: 45;
 }
@@ -135,14 +140,41 @@
   padding: 0 5px;
   border-radius: 31px;
   background: var(--glass-float);
-  backdrop-filter: saturate(1.8) blur(20px);
-  -webkit-backdrop-filter: saturate(1.8) blur(20px);
+  backdrop-filter: saturate(2.1) blur(22px);
+  -webkit-backdrop-filter: saturate(2.1) blur(22px);
   border: 1px solid var(--glass-edge);
-  box-shadow: inset 0 1px 0 var(--glass-hi), var(--glass-shadow);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    inset 0 -1px 2px var(--glass-inner),
+    var(--glass-shadow);
   transform: translateZ(0);
   -webkit-user-select: none;
   user-select: none;
   touch-action: manipulation;
+}
+/* 斜向镜面高光环（左上最亮，右下次亮，两侧收暗） */
+.bottom-nav::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.25px;
+  background: linear-gradient(
+    135deg,
+    var(--glass-rim-1) 0%,
+    var(--glass-rim-fade) 38%,
+    var(--glass-rim-fade) 64%,
+    var(--glass-rim-2) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+/* 仅在支持 backdrop-filter: url() 的 Chromium 上叠加边缘折射滤镜 */
+.bottom-nav.lg-refract {
+  backdrop-filter: url(#voltane-lg-nav) saturate(2.1) blur(16px);
 }
 /* 不支持毛玻璃或开启了「降低透明度」时改用不透明底色，保证文字对比度 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -151,10 +183,15 @@
   }
 }
 @media (prefers-reduced-transparency: reduce) {
-  .bottom-nav {
+  .bottom-nav,
+  .topbar.scrolled,
+  .vehicle-pill {
     background: var(--surface-1);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
+  }
+  .bottom-nav.lg-refract {
+    backdrop-filter: none;
   }
 }
 .nav-ind {
@@ -164,12 +201,18 @@
   left: 5px;
   width: calc((100% - 10px) / 5);
   border-radius: 26px;
-  background: var(--glass-ind);
+  background: var(--glass-ind-bg);
+  border: 1px solid var(--glass-ind-edge);
+  box-shadow: inset 0 1px 0 var(--glass-hi), var(--glass-ind-shadow);
   pointer-events: none;
   opacity: 0;
-  transform: translateX(calc(var(--nav-idx, 0) * 100%));
-  transition: transform 0.24s var(--ease), opacity 0.16s;
+  transform: translateX(var(--nav-x, calc(var(--nav-idx, 0) * 100%)));
+  transition: transform 0.34s cubic-bezier(0.22, 1.25, 0.36, 1), opacity 0.16s;
   will-change: transform;
+}
+.nav-ind.dragging {
+  transition: none;
+  transform: translateX(var(--nav-x, calc(var(--nav-idx, 0) * 100%))) scale(1.06, 0.95);
 }
 .bottom-nav[data-idx] .nav-ind {
   opacity: 1;
@@ -326,6 +369,7 @@
     font-size: 12px;
   }
   .side-link {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -335,7 +379,7 @@
     color: var(--fg-2);
     font-weight: 600;
     font-size: 14px;
-    transition: background 0.15s, color 0.15s;
+    transition: background 0.15s, color 0.15s, box-shadow 0.15s;
   }
   .side-link:hover {
     background: var(--surface-2);
@@ -343,6 +387,17 @@
   .side-link.on {
     background: var(--brand-soft);
     color: var(--brand);
+    box-shadow: inset 0 1px 0 var(--glass-hi);
+  }
+  .side-link.on::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 10px;
+    bottom: 10px;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--brand);
   }
   .side-new {
     margin: 4px 0 12px;

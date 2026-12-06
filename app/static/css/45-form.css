@@ -60,6 +60,11 @@
 }
 
 /* 电量 / 油量 */
+.level-field label .lv-hint {
+  margin-left: 6px;
+  font-weight: 500;
+  white-space: nowrap;
+}
 .level-field label .lv-val {
   margin-left: auto;
   font-weight: 700;
@@ -121,7 +126,14 @@
   opacity: 0.35;
 }
 .soc-pair .lv-num {
-  width: 84px;
+  width: 96px;
+}
+.soc-pair .lv-num .input {
+  padding-left: 10px;
+  padding-right: 24px;
+}
+.soc-pair .lv-num .unit {
+  right: 8px;
 }
 @media (max-width: 480px) {
   .soc-pair {

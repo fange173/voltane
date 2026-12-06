@@ -69,8 +69,8 @@ export function canEdit(v = currentVehicle()) {
   return !!v && (v.role === "owner" || v.role === "editor") && !v.is_archived;
 }
 
-export async function loadVehicles() {
-  state.vehicles = await api("/api/vehicles");
+export async function loadVehicles(prefetched = null) {
+  state.vehicles = prefetched || (await api("/api/vehicles"));
   const saved = store.get("vid") ?? state.user?.settings?.default_vehicle_id;
   const ok = (id) => state.vehicles.some((v) => v.id === id);
   if (!ok(state.vid)) {
@@ -78,6 +78,13 @@ export async function loadVehicles() {
     state.vid = ok(saved) ? saved : active[0]?.id ?? state.vehicles[0]?.id ?? null;
   }
   return state.vehicles;
+}
+
+export function applyTheme(t = pref("theme", "auto")) {
+  if (t === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.dataset.theme = t;
+  const dark = t === "dark" || (t === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0b0d14" : "#f3f4f8");
 }
 
 export function setVehicle(id) {

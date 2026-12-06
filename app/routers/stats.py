@@ -5,9 +5,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+import hashlib
+import json
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
@@ -121,8 +124,17 @@ def _history(led, v: Vehicle, exps) -> Optional[dict]:
     return out
 
 
+def _etag_json(request: Request, payload: dict) -> Response:
+    raw = json.dumps(jsonable_encoder(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    etag = 'W/"' + hashlib.sha1(raw.encode()).hexdigest()[:16] + '"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Cookie"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(raw, media_type="application/json", headers=headers)
+
+
 @router.get("/overview")
-def overview(vehicle_id: int, range: str = "month", user: User = Depends(get_current_user),
+def overview(vehicle_id: int, request: Request, range: str = "month", user: User = Depends(get_current_user),
              db: Session = Depends(get_db)):
     v, role = require_vehicle(db, user, vehicle_id)
     led = load_ledger(db, v)
@@ -155,7 +167,7 @@ def overview(vehicle_id: int, range: str = "month", user: User = Depends(get_cur
     items = items[:4]
     _attach_users(db, items)
     reminders = [r for r in collect_reminders(db, user, v.id) if r["status"] != "inactive"][:3]
-    return {
+    payload = {
         "vehicle": vehicle_dict(v, role),
         "range": {"key": range, "from": d0.isoformat(), "to": d1.isoformat()},
         "period": rep,
@@ -173,6 +185,7 @@ def overview(vehicle_id: int, range: str = "month", user: User = Depends(get_cur
         "record_count": len(led.records),
         "k": led.calib.k,
     }
+    return _etag_json(request, payload)
 
 
 @router.get("/segments")
@@ -203,14 +216,14 @@ def _clamp_from(date_from: Optional[date], first: date) -> date:
 
 
 @router.get("/energy")
-def energy(vehicle_id: int, date_from: Optional[date] = None, date_to: Optional[date] = None,
+def energy(vehicle_id: int, request: Request, date_from: Optional[date] = None, date_to: Optional[date] = None,
            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
     span = data_span(led, exps)
     if not span:
-        return {"months": [], "segments": {}, "totals": {"fuel": None, "elec": None}, "charging": None, "calibration": None}
+        return _etag_json(request, {"months": [], "segments": {}, "totals": {"fuel": None, "elec": None}, "charging": None, "calibration": None})
     d0 = _clamp_from(date_from, span[0])
     d1 = date_to or _today()
     obs = odo_observations(led, exps)
@@ -265,8 +278,8 @@ def energy(vehicle_id: int, date_from: Optional[date] = None, date_to: Optional[
             "samples": [{"ts": iso(ts), "k": round(k, 4), "capacity_est": round(k * 90, 1), "type": ct}
                         for _, k, ct, ts in sorted(c.samples, key=lambda s: s[3])],
         }
-    return {"from": d0.isoformat(), "to": d1.isoformat(), "months": months, "segments": segs,
-            "totals": totals, "charging": charging, "energy_type": v.energy_type}
+    return _etag_json(request, {"from": d0.isoformat(), "to": d1.isoformat(), "months": months, "segments": segs,
+            "totals": totals, "charging": charging, "energy_type": v.energy_type})
 
 
 def _cost_vehicles(db: Session, user: User, vehicle_id: Optional[int]) -> list[Vehicle]:
@@ -277,7 +290,7 @@ def _cost_vehicles(db: Session, user: User, vehicle_id: Optional[int]) -> list[V
 
 
 @router.get("/cost")
-def cost(vehicle_id: Optional[int] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
+def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     vehicles = _cost_vehicles(db, user, vehicle_id)
     ctx = []
@@ -290,7 +303,7 @@ def cost(vehicle_id: Optional[int] = None, date_from: Optional[date] = None, dat
         if s:
             spans.append(s)
     if not spans:
-        return {"months": [], "categories": [], "total_cents": 0}
+        return _etag_json(request, {"months": [], "categories": [], "total_cents": 0})
     d0 = _clamp_from(date_from, min(s[0] for s in spans))
     d1 = date_to or _today()
     months = []
@@ -376,25 +389,25 @@ def cost(vehicle_id: Optional[int] = None, date_from: Optional[date] = None, dat
                    "avg_price": round(p["priced_cents"] / 100 / p["priced_qty"], 3) if p["priced_qty"] > 0 else None,
                    "cents": p["cents"]} for (kind, name), p in places.items()]
     place_list.sort(key=lambda x: -x["count"])
-    return {
+    return _etag_json(request, {
         "from": d0.isoformat(), "to": d1.isoformat(), "months": months, "categories": cat_list,
         "total_cents": total, "mileage": round(total_km, 1), "energy_cost_missing": energy_cost_missing,
         "cost_per_km": (round(amort / 100 / total_km, 3)
                         if total_km >= 1 and not (missing_km or energy_cost_missing) else None),
         "amortized_cents": amort,
         "places": place_list[:20], "prices": prices,
-    }
+    })
 
 
 @router.get("/mileage")
-def mileage_stats(vehicle_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mileage_stats(vehicle_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
     obs = odo_observations(led, exps)
     span = data_span(led, exps)
     if not span:
-        return {"months": [], "points": []}
+        return _etag_json(request, {"months": [], "points": []})
     months = []
     by_month = {}
     for m0, m1 in _months(span[0], max(span[1], _today())):
@@ -409,13 +422,13 @@ def mileage_stats(vehicle_id: int, user: User = Depends(get_current_user), db: S
         if not pts or pts[-1]["odo"] != o:
             pts.append({"ts": iso(t), "odo": o})
     total_days = max((obs[-1][0].date() - obs[0][0].date()).days, 1) if len(obs) > 1 else None
-    return {
+    return _etag_json(request, {
         "months": months,
         "points": pts,
         "daily_avg": round((obs[-1][1] - obs[0][1]) / total_days, 1) if total_days else None,
         "recent_daily": avg_daily_km(obs, _today()),
         "latest_odo": latest_odo_of(obs, v),
-    }
+    })
 
 
 def _sentence(rep: dict, prev: Optional[dict], v: Vehicle, has_entries: bool) -> str:
@@ -471,7 +484,7 @@ def _parse_month(month: Optional[str]) -> tuple:
 
 
 @router.get("/calendar")
-def calendar(vehicle_id: int, month: Optional[str] = None, user: User = Depends(get_current_user),
+def calendar(vehicle_id: int, request: Request, month: Optional[str] = None, user: User = Depends(get_current_user),
              db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
     y, m = _parse_month(month)
@@ -506,7 +519,7 @@ def calendar(vehicle_id: int, month: Optional[str] = None, user: User = Depends(
     for d in days.values():
         d["items"].sort(key=lambda x: x["occurred_at"])
     exps = load_expenses(db, v.id)
-    return {"month": f"{y:04d}-{m:02d}", "days": days, "report": _month_report(v, led, exps, y, m)}
+    return _etag_json(request, {"month": f"{y:04d}-{m:02d}", "days": days, "report": _month_report(v, led, exps, y, m)})
 
 
 @router.get("/monthly-report")

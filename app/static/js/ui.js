@@ -78,26 +78,43 @@ document.addEventListener("keydown", (e) => {
 /** 手机上从抓手或标题栏下拉关闭。 */
 function bindSwipeDown(root, ctx) {
   const sh = $(".sheet", root);
+  const scrim = $(".sheet-scrim", root);
   const handles = [$(".sheet-grip", root), $(".sheet-head", root)];
   let y0 = null;
+  let t0 = 0;
   let dy = 0;
   handles.forEach((h) => {
     h.addEventListener("touchstart", (e) => {
       y0 = e.touches[0].clientY;
+      t0 = Date.now();
       dy = 0;
       sh.style.transition = "none";
+      if (scrim) scrim.style.transition = "none";
     }, { passive: true });
     h.addEventListener("touchmove", (e) => {
       if (y0 == null) return;
       dy = Math.max(0, e.touches[0].clientY - y0);
       sh.style.transform = `translateY(${dy}px)`;
+      if (scrim) scrim.style.opacity = String(Math.max(0.15, 1 - dy / 320));
     }, { passive: true });
-    h.addEventListener("touchend", () => {
-      sh.style.transition = "";
-      if (dy > 90) ctx.close();
-      else sh.style.transform = "";
+    const reset = () => {
+      sh.style.transition = "transform 0.28s cubic-bezier(0.22, 1.15, 0.36, 1)";
+      if (scrim) scrim.style.transition = "opacity 0.22s var(--ease)";
+      sh.style.transform = "";
+      if (scrim) scrim.style.opacity = "";
       y0 = null;
+    };
+    h.addEventListener("touchend", () => {
+      const dt = Math.max(1, Date.now() - t0);
+      const velocity = dy / dt;
+      if (dy > 85 || (dy > 35 && velocity > 0.45)) {
+        sh.style.transition = "transform 0.28s cubic-bezier(0.22, 1.15, 0.36, 1)";
+        if (scrim) scrim.style.transition = "opacity 0.22s var(--ease)";
+        ctx.close();
+        y0 = null;
+      } else reset();
     });
+    h.addEventListener("touchcancel", reset, { passive: true });
   });
 }
 
@@ -188,12 +205,40 @@ export function switchRow(name, label, checked, sub = "") {
     <input type="checkbox" name="${name}" ${checked ? "checked" : ""}><span class="track"></span></label>`;
 }
 
-/** 分段控件：点击切换 .on，返回当前值的 getter。 */
+/** 分段控件：点击切换 .on 并平滑移动滑块，返回当前值的 getter。 */
 export function bindSegmented(el, onChange) {
+  let ind = el.querySelector(".seg-ind");
+  if (!ind && el.classList.contains("segmented")) {
+    ind = document.createElement("span");
+    ind.className = "seg-ind";
+    ind.setAttribute("aria-hidden", "true");
+    el.prepend(ind);
+  }
+  const sync = (instant = false) => {
+    if (!ind) return;
+    const active = el.querySelector("button.on");
+    if (!active || !active.offsetWidth) return;
+    if (instant) ind.style.transition = "none";
+    ind.style.width = `${active.offsetWidth}px`;
+    ind.style.transform = `translateX(${active.offsetLeft}px)`;
+    el.classList.add("has-ind");
+    if (instant) {
+      void ind.offsetWidth;
+      ind.style.transition = "";
+    }
+  };
+  if (ind) {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => sync(true));
+    else sync(true);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() => sync(true)).observe(el);
+    }
+  }
   el.addEventListener("click", (e) => {
     const b = e.target.closest("button[data-v]");
     if (!b || b.classList.contains("on")) return;
     el.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    sync(false);
     onChange?.(b.dataset.v);
   });
   return () => el.querySelector("button.on")?.dataset.v;

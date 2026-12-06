@@ -152,7 +152,8 @@ def style_css(request: Request):
     css, etag = _css_bundle()
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
-    return Response(css, media_type="text/css", headers={"ETag": etag, "Cache-Control": "no-cache"})
+    cc = "public, max-age=31536000, immutable" if request.query_params.get("v") else "no-cache"
+    return Response(css, media_type="text/css", headers={"ETag": etag, "Cache-Control": cc})
 
 
 class NoCacheStatic(StaticFiles):

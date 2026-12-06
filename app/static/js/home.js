@@ -1,5 +1,5 @@
 /* home.js — 概览：最近能耗、本期 KPI、快捷记录、待确认、提醒、提车至今、最近记录 */
-import { sparkline } from "./charts.js";
+import { bindSparkTooltip, sparkline } from "./charts.js";
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { listen, openQuickAdd, resetView, setAside, setNav, setTitle, view } from "./shell.js";
@@ -7,11 +7,12 @@ import { canEdit, currentVehicle, emit, pref, savePref, state } from "./state.js
 import { bindRows, itemRow, openDetail } from "./records.js";
 import { reminderRow } from "./reminders.js";
 import { HELP_CPK, MIN_CENTS, MIN_KM, avatar, bindSegmented, changeTag, emptyState, helpTip, qTag, skeleton, toast, toastError } from "./ui.js";
-import { $, $$, ago, api, durationText, esc, fixed, fmtDate, html, km, money, num, parseLocal, raw } from "./util.js";
+import { $, $$, ago, api, durationText, esc, fixed, fmtDate, html, km, money, num, parseLocal, raw, store } from "./util.js";
 
 const RANGES = [["month", "本月"], ["30d", "近30天"], ["year", "今年"], ["all", "全部"]];
 let costScopeSaving = false;
 let costData = null;
+let overviewRequestId = 0;
 const HINT = {
   need_start: "还没有记录：先记一条「状态快照」或一次「加满」作为起点",
   need_full: "下次加油建议加满，之后油耗就准了",
@@ -28,19 +29,38 @@ export async function homePage() {
   const el = view();
   const v = currentVehicle();
   if (!v) return welcome(el);
-  el.innerHTML = String(skeleton(4, 120));
+  const cacheKey = (vv, range) => `home-cache-${state.user?.id || 0}-${vv.id}-${vv.has_fuel ? 1 : 0}${vv.has_elec ? 1 : 0}-${range}`;
+  const initRange = pref("home_range", "month");
+  let hasRendered = false;
+  const cached = store.get(cacheKey(v, initRange), null);
   listen("data-changed", () => load());
   listen("vehicle-changed", () => homePage());
   const load = async () => {
     const vv = currentVehicle();
     if (!vv) return;
+    const range = pref("home_range", "month");
+    const id = ++overviewRequestId;
+    const isCurrent = () => id === overviewRequestId && location.pathname === "/" && currentVehicle()?.id === vv.id;
     try {
-      const d = await api(`/api/stats/overview?vehicle_id=${vv.id}&range=${pref("home_range", "month")}`);
-      if (location.pathname === "/" && currentVehicle()?.id === vv.id) render(el, vv, d, load);
+      const d = await api(`/api/stats/overview?vehicle_id=${vv.id}&range=${range}`);
+      store.set(cacheKey(vv, range), d);
+      if (isCurrent()) {
+        hasRendered = true;
+        render(el, vv, d, load);
+      }
     } catch (e) {
-      el.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
+      if (isCurrent()) {
+        if (hasRendered) toastError(e);
+        else el.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
+      }
     }
   };
+  if (cached) {
+    hasRendered = true;
+    render(el, v, cached, load);
+  } else {
+    el.innerHTML = String(skeleton(4, 120));
+  }
   await load();
 }
 
@@ -55,10 +75,34 @@ function welcome(el) {
     </div></div>`);
 }
 
+function isEmptyMonth(d) {
+  const p = d.period || {};
+  const hasRecentInRange = d.recent?.some((it) => {
+    const day = it.occurred_at?.slice(0, 10);
+    return day && d.range?.from && d.range?.to && day >= d.range.from && day <= d.range.to;
+  });
+  return (
+    d.range?.key === "month" &&
+    p.mileage_known === false &&
+    !p.mileage &&
+    !p.fuel_count &&
+    !p.elec_count &&
+    !p.fuel_l &&
+    !p.elec_kwh &&
+    !p.total_cents &&
+    !p.energy_cost_missing &&
+    !p.summary_cents &&
+    !hasRecentInRange &&
+    !d.in_progress?.length
+  );
+}
+
 function render(el, v, d, reload) {
   const p = d.period;
   const prev = d.prev;
   costData = { p, prev };
+  const emptyMonth = isEmptyMonth(d);
+  const hasHistoryRecords = (d.recent?.length ?? 0) > 0;
   const mileage = p.mileage_known === false ? null : p.mileage;
   const prevMileage = prev?.mileage_known === false ? null : prev?.mileage;
   const editable = canEdit(v);
@@ -73,15 +117,18 @@ function render(el, v, d, reload) {
         <div class="row between range-row">
           <div class="segmented range-seg" id="range-seg">${RANGES.map(([k, l]) => html`<button data-v="${k}" class="${k === d.range.key ? "on" : ""}">${l}</button>`)}</div>
         </div>
-        <div class="kpi-grid">
-          ${kpi("里程", mileage == null ? "—" : km(mileage), mileage == null ? "" : "km", changeTag(mileage, prevMileage, { neutral: true, min: MIN_KM }), "road", mileage == null ? "里程数据不足" : "")}
-          <div id="home-cost-card">${costCard(p, prev)}</div>
-          ${v.has_fuel ? quantityCard(p, "fuel") : ""}
-          ${v.has_elec ? quantityCard(p, "elec") : ""}
-          ${perKmCard(p, prev, true)}
-          ${perKmCard(p, prev, false)}
-        </div>
-        ${editable ? quickRow(v) : ""}
+        ${emptyMonth ? html`<div class="card empty-month-bar">
+            <span class="small muted">本月暂无记录</span>
+            ${hasHistoryRecords ? html`<button type="button" class="link-btn" data-switch-range="30d">查看近 30 天 ›</button>` : ""}
+          </div>`
+          : html`<div class="kpi-grid">
+            ${kpi("里程", mileage == null ? "—" : km(mileage), mileage == null ? "" : "km", changeTag(mileage, prevMileage, { neutral: true, min: MIN_KM }), "road", mileage == null ? "里程数据不足" : "")}
+            <div id="home-cost-card">${costCard(p, prev)}</div>
+            ${v.has_fuel ? quantityCard(p, "fuel") : ""}
+            ${v.has_elec ? quantityCard(p, "elec") : ""}
+            ${perKmCard(p, prev, true)}
+            ${perKmCard(p, prev, false)}
+          </div>`}
       </div>
       ${pending || reminders || history ? html`<div class="home-side stack">${pending}${reminders}${history}</div>` : ""}
     </div>
@@ -93,12 +140,13 @@ function render(el, v, d, reload) {
     savePref("home_range", k);
     reload();
   });
+  $("[data-switch-range]", el)?.addEventListener("click", (e) => {
+    e.currentTarget.disabled = true;
+    savePref("home_range", e.currentTarget.dataset.switchRange);
+    reload();
+  });
   bindCostCard(el);
   $("#recent") && bindRows($("#recent"));
-  $$("[data-quick]", el).forEach((b) => b.addEventListener("click", async () => {
-    const { openRecordForm } = await import("./record-form.js");
-    openRecordForm({ kind: b.dataset.quick });
-  }));
   $$("[data-finish]", el).forEach((b) => b.addEventListener("click", async () => {
     const r = d.in_progress.find((x) => x.id === +b.dataset.finish);
     const { openRecordForm } = await import("./record-form.js");
@@ -116,6 +164,10 @@ function render(el, v, d, reload) {
     toast("已隐藏，可在「我的」里重新打开");
   });
   $$("[data-rem]", el).forEach((b) => b.addEventListener("click", () => navigate("/reminders")));
+  $$("[data-spark-key]", el).forEach((box) => {
+    const k = box.dataset.sparkKey;
+    bindSparkTooltip(box, d.spark?.[k], k === "fuel" ? "L" : "kWh");
+  });
   renderAside(v);
 }
 
@@ -135,7 +187,7 @@ function quantityCard(p, energy) {
   const amount = fuel ? p.fuel_l : p.elec_kwh;
   const known = amount != null && (count > missing || amount > 0);
   const foot = [`${count} 次`];
-  if (missing) foot.push(`${known ? "已知小计，" : ""}${missing} 笔未填${fuel ? "油量" : "电量"}`);
+  if (missing) foot.push(`${known ? "含 " : ""}${missing} 笔未填`);
   if (fuel && count && !p.energy_cost_missing) foot.push(money(p.fuel_cents));
   if (!fuel && p.home_share != null && !missing) foot.push(`家充 ${num(p.home_share * 100, 0)}%`);
   return kpi(fuel ? "加油" : "充电", known ? num(amount, 2) : missing ? "未填" : "—", known ? (fuel ? "L" : "kWh") : "", "",
@@ -147,7 +199,7 @@ function perKmCard(p, prev, energyOnly) {
   const costMissing = p.energy_cost_missing ?? 0;
   const value = p.mileage_known === false || costMissing ? null : p[key];
   const comparable = prev && prev.mileage_known !== false && prev.mileage >= MIN_KM && !prev.energy_cost_missing;
-  return kpi(energyOnly ? "每公里补能支出" : "每公里成本（含摊销）", value == null ? "—" : "¥" + fixed(value), "",
+  return kpi(energyOnly ? "每公里补能" : "每公里总成本", value == null ? "—" : "¥" + fixed(value), "",
     changeTag(value, comparable ? prev[key] : null), energyOnly ? "coin" : "receipt",
     costMissing ? `${costMissing} 笔补能金额未填` : "", "", energyOnly ? "" : HELP_CPK);
 }
@@ -176,7 +228,7 @@ function costCard(p, prev) {
 
 function bindCostCard(el) {
   const card = $("#home-cost-card", el);
-  card.addEventListener("click", async (e) => {
+  card?.addEventListener("click", async (e) => {
     if (!e.target.closest(".cost-scope-toggle") || costScopeSaving || !state.user) return;
     const user = state.user;
     const previous = user.settings?.home_cost_scope;
@@ -210,15 +262,6 @@ function kpi(label, value, unit, delta, ico, sub = "", tone = "", help = "", act
     <div class="kpi-label">${raw(icon(ico, 16))}${label}${help ? helpTip(help, label + "说明") : ""}${action}</div>
     <div class="kpi-value num">${value}<small>${unit}</small></div>
     <div class="kpi-foot">${delta || ""}${sub ? html`<span class="tiny muted">${sub}</span>` : ""}</div></div>`;
-}
-
-function quickRow(v) {
-  const b = [];
-  if (v.has_fuel) b.push(html`<button class="quick fuel" data-quick="fuel">${raw(icon("fuel", 20))}<span>加油</span></button>`);
-  if (v.has_elec) b.push(html`<button class="quick elec" data-quick="charge">${raw(icon("bolt", 20))}<span>充电</span></button>`);
-  b.push(html`<button class="quick snapshot" data-quick="snapshot">${raw(icon("gauge", 20))}<span>快照</span></button>`);
-  b.push(html`<button class="quick expense" data-quick="expense">${raw(icon("receipt", 20))}<span>记费用</span></button>`);
-  return html`<div class="quick-row">${b}</div>`;
 }
 
 /* ---------- 最近能耗 ---------- */
@@ -259,28 +302,39 @@ function heroCard(v, d) {
   const c = hybrid && L.combined;
   const paired = c && c.equiv_per100 != null;
   const sources = [["fuel", "油耗", "L"], ["elec", "电耗", "kWh"]].filter(([key]) => v["has_" + key]);
+  const available = sources.filter(([key]) => L[key].per100 != null);
+  let tipText = "";
   if (paired) {
     const factor = v.calc_settings?.kwh_per_l ?? 8.9;
     body = html`<div class="big-pair">${bigNum(c.equiv_per100, "折合油耗", "L", "combined", c.quality)}
-      <div class="big-side">${componentMetric("同区间油耗", c.per100, "L/100km", "fuel-c")}
-        ${componentMetric("同区间电耗", c.elec_per100, "kWh/100km", "elec-c")}</div></div>
-      <p class="hero-scope">${scopeText(c)} ${helpTip(`同一区间内，折合油耗 = 油耗 + 电耗 ÷ ${factor}。当前车辆按 1 L 汽油折合 ${factor} kWh 计算。`, "折合油耗说明")}</p>`;
+      <div class="big-side">${componentMetric("油耗", c.per100, "L/100km", "fuel-c")}
+        ${componentMetric("电耗", c.elec_per100, "kWh/100km", "elec-c")}</div></div>`;
     const oilRange = rangeText(c, "L");
-    foot = [oilRange && `油耗${oilRange}`, c.elec_share != null && `电能占比 ${num(c.elec_share * 100, 0)}%`,
-      c.cost_per_km != null && `区间补能成本 ¥${fixed(c.cost_per_km)}/km`];
+    tipText = [scopeText(c), oilRange && `油耗${oilRange}`, `折合公式：油耗 + 电耗 ÷ ${factor}（1 L 油 = ${factor} kWh 电）`].filter(Boolean).join("；");
+    foot = [
+      c.distance != null && `覆盖 ${km(c.distance)} km`,
+      c.elec_share != null && `电能 ${num(c.elec_share * 100, 0)}%`,
+      c.cost_per_km != null && `¥${fixed(c.cost_per_km)}/km`,
+    ];
   } else {
     body = html`<div class="big-pair">${sources.map(([key, label, unit]) => {
       const x = L[key];
-      const scope = scopeText(x);
-      const range = rangeText(x, unit);
+      const end = x.end_ts || x.to_ts;
+      const meta = [end && `截至 ${fmtDate(end)}`, rangeText(x, unit)].filter(Boolean).join(" · ");
       return html`<div>${bigNum(x.per100, label, unit, key, x.quality)}
-        ${scope ? html`<p class="hero-scope">${scope}</p>` : ""}
-        ${range ? html`<p class="hero-scope">${range}</p>` : ""}</div>`;
+        ${meta ? html`<p class="hero-scope">${meta}</p>` : ""}</div>`;
     })}</div>`;
-    if (hybrid) foot.push("油电各取各自的可用区间，不作折合");
-    else {
+    const tips = sources.map(([key, label, unit]) => {
+      const x = L[key];
+      const s = scopeText(x);
+      return s ? `${label}：${s}` : "";
+    }).filter(Boolean);
+    tipText = tips.join("；");
+    if (hybrid && available.length > 1) foot.push("油电各自独立计算");
+    else if (!hybrid) {
       const x = L[sources[0][0]];
-      if (x.cost_per_km != null) foot.push(`区间补能成本 ¥${fixed(x.cost_per_km)}/km`);
+      if (x.distance != null) foot.push(`覆盖 ${km(x.distance)} km`);
+      if (x.cost_per_km != null) foot.push(`¥${fixed(x.cost_per_km)}/km`);
     }
   }
   for (const [key] of sources) {
@@ -295,28 +349,25 @@ function heroCard(v, d) {
   const sparks = sources.flatMap(([key, label]) => {
     const pts = (d.spark[key] || []).filter((x) => x.per100 != null);
     if (pts.length < 2) return [];
-    return html`<div class="hero-spark"><span class="tiny"><i class="lg-dot ${key}"></i>${label}趋势 · 最近 ${pts.length} 段</span>
+    return html`<div class="hero-spark" data-spark-key="${key}"><span class="tiny"><i class="lg-dot ${key}"></i>${label}趋势</span>
       ${raw(sparkline(pts.map((x) => x.per100), { color: key, w: 240, hollow: pts.map((x) => x.quality !== "A") }))}</div>`;
   });
-  const available = sources.filter(([key]) => L[key].per100 != null);
   let title;
-  if (paired) title = c.scope === "segment" ? "最近可算的油电综合段" : "油电综合粗估";
+  if (paired) title = c.scope === "segment" ? "综合能耗" : "综合粗估";
   else if (!available.length) title = "能耗数据不足";
-  else if (available.length > 1) title = "油耗与电耗（分开计算）";
+  else if (available.length > 1) title = "近期能耗";
   else {
     const [key, label] = available[0];
-    title = L[key].quality === "C" ? `${label}粗估` : `最近可算的${label}`;
+    title = L[key].quality === "C" ? `${label}粗估` : `近期${label}`;
   }
-  const slf = d.since_last_full;
   return html`<section class="card hero">
-    <div class="row between"><span class="card-title">${title}</span><a class="hero-link" data-link href="/stats/energy">能耗详情 ›</a></div>
+    <div class="row between"><span class="card-title">${title}${tipText ? helpTip(tipText, `${title}说明`) : ""}</span><a class="hero-link" data-link href="/stats/energy">详情 ›</a></div>
     ${body}
-    ${foot.some(Boolean) ? html`<div class="hero-foot">${foot.filter(Boolean).map((s) => html`<span>${s}</span>`)}</div>` : ""}
-    ${t && (t.overall || t.drive || t.idle) ? html`<div class="hero-period"><p class="tiny muted">所选时段 · ${fmtDate(d.range.from)} 至 ${fmtDate(d.range.to)}</p><div class="big-side">
+    ${foot.some(Boolean) ? html`<div class="hero-foot hero-pills">${foot.filter(Boolean).map((s) => html`<span class="hero-pill">${s}</span>`)}</div>` : ""}
+    ${t && (t.overall || t.drive || t.idle) ? html`<div class="hero-period"><p class="tiny muted">${fmtDate(d.range.from)} – ${fmtDate(d.range.to)}</p><div class="big-side">
       ${componentMetric("行驶电耗", t.drive?.per100, "kWh/100km")}${componentMetric("综合电耗（含静置）", t.overall?.per100, "kWh/100km")}
-      ${t.idle ? componentMetric("静置耗电", t.idle.amount, "kWh") : ""}</div></div>` : ""}
+      ${t.idle ? componentMetric(t.idle.estimated_amount > 0 && !(t.idle.measured_amount > 0) ? "估算静置" : "静置耗电", t.idle.amount, "kWh") : ""}</div></div>` : ""}
     ${sparks.length ? html`<div class="hero-sparks">${sparks}</div>` : ""}
-    ${slf && slf.km > 0 ? html`<div class="tiny muted">距上次加满已行驶 ${km(slf.km)} km</div>` : ""}
   </section>
   ${hint ? html`<div class="callout ${hintKind === "fuel" ? "fuel" : "elec"}">${raw(icon("sparkle", 18))}<span class="grow">${hint}</span>
     ${editable && hintKind ? html`<button class="btn btn-sm ${hintKind === "fuel" ? "btn-fuel" : "btn-elec"}" data-hero-action="${hintKind}">${hintKind === "fuel" ? "记加油" : "记充电"}</button>` : ""}</div>` : ""}`;

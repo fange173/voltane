@@ -2,19 +2,14 @@
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { onLeave, refreshChrome, resetView, setNav, setTitle, view } from "./shell.js";
-import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, currentVehicle, emit, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
+import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, currentVehicle, emit, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
 import { itemRow } from "./records.js";
 import { avatar, bindSegmented, confirmDialog, emptyState, promptDialog, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
 import { $, $$, api, esc, fmtDate, html, money, num, raw, toNum } from "./util.js";
 
 const COLORS = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#14B8A6"];
 
-export function applyTheme(t = pref("theme", "auto")) {
-  if (t === "auto") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.dataset.theme = t;
-  const dark = t === "dark" || (t === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0b0d14" : "#f3f4f8");
-}
+export { applyTheme };
 
 export function mePage() {
   resetView();

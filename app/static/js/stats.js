@@ -10,6 +10,24 @@ import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, todayISO } 
 
 const TABS = [["energy", "能耗"], ["cost", "花费"], ["mileage", "里程"], ["calendar", "日历"]];
 const CAT_COLOR = { fuel: "fuel", elec: "elec", maintenance: "expense", insurance: "brand", other: "snapshot" };
+const statsCache = new Map();
+let statsReqId = 0;
+
+async function loadStats(body, url, renderFn) {
+  const reqId = ++statsReqId;
+  const key = `${state.user?.id || 0}:${url}`;
+  const cached = statsCache.get(key);
+  if (cached) renderFn(cached);
+  try {
+    const d = await api(url);
+    statsCache.set(key, d);
+    if (reqId === statsReqId && body.isConnected !== false) renderFn(d);
+  } catch (e) {
+    if (reqId === statsReqId && body.isConnected !== false && !cached) {
+      body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
+    }
+  }
+}
 
 function monthsAgo(n) {
   const d = new Date();
@@ -42,7 +60,10 @@ export async function statsPage({ params }) {
   listen("vehicle-changed", () => statsPage({ params }));
   const body = $("#stats-body");
   const run = () => ({ energy: energyTab, cost: costTab, mileage: mileageTab, calendar: calendarTab }[tab] || energyTab)(body, v);
-  listen("data-changed", run);
+  listen("data-changed", () => {
+    statsCache.clear();
+    run();
+  });
   await run();
 }
 
@@ -51,13 +72,12 @@ export async function statsPage({ params }) {
 async function energyTab(body, v) {
   const rk = pref("energy_range", "12m");
   const from = RANGE_FROM[rk]();
-  let d;
-  try {
-    d = await api(`/api/stats/energy?vehicle_id=${v.id}${from ? "&date_from=" + from : ""}`);
-  } catch (e) {
-    body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
-    return;
-  }
+  await loadStats(body, `/api/stats/energy?vehicle_id=${v.id}${from ? "&date_from=" + from : ""}`, (d) => {
+    renderEnergyTab(body, v, rk, d);
+  });
+}
+
+function renderEnergyTab(body, v, rk, d) {
   const trend = (segs) => segs.filter((s) => s.status === "ok" && s.kind === "drive" && !s.excluded && s.per100 != null);
   const fuelT = trend(d.segments.fuel || []);
   const elecT = trend(d.segments.elec || []);
@@ -78,14 +98,14 @@ async function energyTab(body, v) {
       ${v.has_elec ? energyKpi("综合电耗", tot.elec?.overall, "kWh", "elec", "含静置", HELP.overall) : ""}
       ${v.has_elec ? idleKpi(tot.elec?.idle) : ""}
     </div>
-    ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势</span><span class="card-sub">${fuelT.length} 段 · L/100km · 空心点为估算</span></div>
+    ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势${helpTip("空心点表示估算段", "油耗趋势说明")}</span><span class="card-sub">${fuelT.length} 段 · L/100km</span></div>
       <div id="c-fuel" class="${fuelT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
-    ${v.has_elec ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电耗趋势</span><span class="card-sub">${elecT.length} 段 · kWh/100km · 不含静置段</span></div>
+    ${v.has_elec ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电耗趋势${helpTip("仅统计行驶段，不含静置耗电", "电耗趋势说明")}</span><span class="card-sub">${elecT.length} 段 · kWh/100km</span></div>
       <div id="c-elec" class="${elecT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
-    <div class="card chart-card"><div class="card-head"><span class="card-title">每公里补能支出</span><span class="card-sub">元/km · 按月</span></div><div id="c-cpk" class="${d.months.filter((m) => m.mileage > 0 && m.energy_cost_per_km != null).length < 2 ? "" : "chart-box"}"></div></div>
+    <div class="card chart-card"><div class="card-head"><span class="card-title">每公里补能</span><span class="card-sub">元/km · 按月</span></div><div id="c-cpk" class="${d.months.filter((m) => m.mileage > 0 && m.energy_cost_per_km != null).length < 2 ? "" : "chart-box"}"></div></div>
     ${d.charging ? chargingBlock(d.charging) : ""}
     ${comb.length ? html`<div class="section-title"><span>油电综合段</span><span>${comb.length} 段</span></div>
-      <div class="card flush list">${comb.slice().reverse().slice(0, 12).map((s) => html`<button class="list-item seg-row" data-end="${s.end_id}">
+      <div class="card flush list">${comb.slice().reverse().slice(0, 12).map((s) => html`<button class="list-item seg-row" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
         <span class="grow"><span class="rec-title">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} <span class="muted tiny">${km(s.distance)} km · ${s.anchor === "full" ? "满到满" : "油表估算"}</span></span>
           <span class="rec-sub">${s.cost_per_km != null ? `¥${fixed(s.cost_per_km)}/km · ` : ""}${s.equiv_per100 != null ? `等效 ${num(s.equiv_per100)} L/100km · ` : ""}${s.elec_share != null ? `电能 ${num(s.elec_share * 100, 0)}%` : ""}</span></span>
         <span class="rec-right"><b class="num fuel-c">${num(s.per100)} L/100km</b><b class="num elec-c tiny">${s.elec_per100 != null ? num(s.elec_per100) + " kWh/100km" : "–"}</b></span></button>`)}</div>` : ""}
@@ -117,13 +137,18 @@ async function energyTab(body, v) {
       $("#c-soc", body).innerHTML = `<div class="chart-empty" style="height:156px">充电时填上开始电量，这里会显示你习惯在多少电量时充电</div>`;
     }
   }
-  body.querySelectorAll(".seg-row").forEach((b) => b.addEventListener("click", () => openDetail("record", +b.dataset.end)));
+  body.querySelectorAll(".seg-row").forEach((b) => b.addEventListener("click", () => {
+    if (!b.dataset.end) return;
+    openDetail("record", +b.dataset.end, {
+      focusSegment: { energy: b.dataset.energy, start_id: +b.dataset.start, end_id: +b.dataset.end },
+    });
+  }));
 }
 
 const HELP = {
   drive: "只算开车时的能耗：不含静置段，也不含你勾了「不计入行驶能耗」的段。跨月或跨范围的段按段内里程比例分摊。",
   overall: "所有段合计的用电 ÷ 里程，包括停着时的耗电（哨兵、空调等），反映实际花掉的电。",
-  idle: "停车期间掉的电。里程几乎没动的段直接算静置；你标成「哨兵/静置」但有行驶里程的段，按平时的行驶电耗扣掉行驶部分，剩下的才算静置。",
+  idle: "停车期间掉的电。里程几乎没动的段直接算静置。标成「哨兵/静置」且有行驶里程的段，按平时的行驶电耗估算并扣除行驶用电。缺少行驶基线时，整段用电计为静置。",
 };
 
 /** 趋势点少于 2 个时画不成线，改成紧凑信息条。 */
@@ -142,12 +167,18 @@ function energyKpi(label, t, unit, tone, sub = "", help = "") {
     <div class="kpi-foot">${t ? html`<span class="tiny muted">${km(t.distance)} km${sub ? " · " + sub : ""}</span>${qTag(t.quality)}` : html`<span class="tiny muted">还没有可用的段</span>`}</div></div>`;
 }
 
+const isEstimatedOnlyIdle = (idle) => Boolean(idle?.estimated_amount > 0 && !(idle?.measured_amount > 0));
+
 function idleKpi(idle) {
+  const estimatedOnly = isEstimatedOnlyIdle(idle);
   const parts = [];
   if (idle?.share != null) parts.push(`约占总用电 ${num(idle.share * 100, 1)}%`);
   if (idle?.per_day != null && idle.per_day > 0) parts.push(`快照日均 ${num(idle.per_day)} kWh/天`);
-  if (idle?.estimated_amount > 0) parts.push(`含长停拆分估算 ${num(idle.estimated_amount, 1)} kWh`);
-  return html`<div class="kpi card"><div class="kpi-label">${raw(icon("gauge", 16))}静置损耗${helpTip(HELP.idle, "静置损耗说明")}</div>
+  if (!estimatedOnly && idle?.estimated_amount > 0) {
+    parts.push(`其中估算 ${num(idle.estimated_amount, 1)} kWh`);
+  }
+  const label = estimatedOnly ? "估算静置损耗" : "静置损耗";
+  return html`<div class="kpi card"><div class="kpi-label">${raw(icon("gauge", 16))}${label}${helpTip(HELP.idle, "静置损耗说明")}</div>
     <div class="kpi-value num">${idle?.amount != null ? html`${num(idle.amount, 1)}<small>kWh</small>` : "—"}</div>
     <div class="kpi-foot"><span class="tiny muted">${parts.join(" · ") || (idle?.amount != null ? "按本期静置段统计" : "还没有可用的静置段")}</span></div></div>`;
 }
@@ -181,7 +212,9 @@ function segList(v, d) {
     const quantityUnit = s.energy === "fuel" ? "L" : "kWh";
     const unit = `${quantityUnit}/100km`;
     const uncertain = s.energy === "fuel" && s.amount === 0 ? "低于油表分辨率" : "误差大";
+    const splitIdle = s.status === "ok" && s.kind === "idle" && s.drive_part != null;
     const val = s.status !== "ok" ? html`<span class="badge warn">${{ missed: "漏记", negative: "异常", incomplete: "含汇总", uncertain }[s.status] || "–"}</span>`
+      : splitIdle ? html`<b class="num">约 ${num(s.idle_amount)} ${quantityUnit}</b><span class="tiny muted">共耗 ${num(s.amount)} ${quantityUnit}</span>`
       : s.kind === "idle" ? html`<b class="num">共耗 ${num(s.idle_amount ?? s.amount)} ${quantityUnit}</b>` : html`<b class="num ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${num(s.per100)} ${unit}</b>`;
     const tags = [];
     // 静置段只出一个徽章；只有拆出了行驶部分的段，「不计入行驶能耗」才有意义
@@ -190,9 +223,12 @@ function segList(v, d) {
     if (s.tag !== "normal" && s.tag !== "idle") tags.push(html`<span class="badge brand">${SEGMENT_TAGS[s.tag]}</span>`);
     if (s.excluded && (s.kind !== "idle" || s.drive_part != null)) tags.push(html`<span class="badge">已排除</span>`);
     if (s.anomaly) tags.push(html`<span class="badge warn">${{ high: "偏高", low: "偏低", parked: "停放", idle_high: "耗电偏高" }[s.anomaly]}</span>`);
-    return html`<button class="list-item seg-row" data-end="${s.end_id}">
+    const subParts = splitIdle
+      ? [`行驶 ${km(s.distance)} km`, s.energy === "fuel" ? "估算静置耗油" : "估算静置耗电", `${num(s.days, 1)} 天`]
+      : [`${km(s.distance)} km`, `${num(s.days, 1)} 天`, s.quality !== "A" ? "估算" : ""];
+    return html`<button class="list-item seg-row" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
       <span class="ico sm ${s.energy === "fuel" ? "fuel" : "elec"}">${raw(icon(s.energy === "fuel" ? "fuel" : "bolt", 16))}</span>
-      <span class="grow"><span class="rec-title">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} ${tags}</span><span class="rec-sub">${km(s.distance)} km · ${num(s.days, 1)} 天${s.quality !== "A" ? " · 估算" : ""}</span></span>
+      <span class="grow"><span class="rec-title">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} ${tags}</span><span class="rec-sub">${subParts.filter(Boolean).join(" · ")}</span></span>
       <span class="rec-right">${val}</span></button>`;
   });
 }
@@ -203,13 +239,12 @@ async function costTab(body, v) {
   const rk = pref("cost_range", "12m");
   const scope = pref("cost_scope", "vehicle");
   const from = RANGE_FROM[rk]();
-  let d;
-  try {
-    d = await api(`/api/stats/cost?${scope === "vehicle" ? "vehicle_id=" + v.id + "&" : ""}${from ? "date_from=" + from : ""}`);
-  } catch (e) {
-    body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
-    return;
-  }
+  await loadStats(body, `/api/stats/cost?${scope === "vehicle" ? "vehicle_id=" + v.id + "&" : ""}${from ? "date_from=" + from : ""}`, (d) => {
+    renderCostTab(body, v, rk, scope, d);
+  });
+}
+
+function renderCostTab(body, v, rk, scope, d) {
   const months = d.months || [];
   const hasSummary = months.some((m) => m.summary > 0);
   const paidTotal = amountText(d.total_cents, d.energy_cost_missing, false);
@@ -313,13 +348,12 @@ function catTone(key) {
 /* ---------- 里程 ---------- */
 
 async function mileageTab(body, v) {
-  let d;
-  try {
-    d = await api(`/api/stats/mileage?vehicle_id=${v.id}`);
-  } catch (e) {
-    body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
-    return;
-  }
+  await loadStats(body, `/api/stats/mileage?vehicle_id=${v.id}`, (d) => {
+    renderMileageTab(body, d);
+  });
+}
+
+function renderMileageTab(body, d) {
   const subbar = $("#stats-subbar");
   if (subbar) subbar.innerHTML = "";
   const months = (d.months || []).slice(-24);
@@ -353,13 +387,12 @@ async function calendarTab(body, v) {
   const subbar = $("#stats-subbar");
   if (subbar) subbar.innerHTML = "";
   if (!calMonth) calMonth = todayISO().slice(0, 7);
-  let d;
-  try {
-    d = await api(`/api/stats/calendar?vehicle_id=${v.id}&month=${calMonth}`);
-  } catch (e) {
-    body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
-    return;
-  }
+  await loadStats(body, `/api/stats/calendar?vehicle_id=${v.id}&month=${calMonth}`, (d) => {
+    renderCalendarTab(body, v, d);
+  });
+}
+
+function renderCalendarTab(body, v, d) {
   const [y, m] = calMonth.split("-").map(Number);
   const first = new Date(y, m - 1, 1);
   const daysIn = new Date(y, m, 0).getDate();
@@ -405,7 +438,7 @@ async function calendarTab(body, v) {
             ${v.has_fuel && rep.fuel?.drive ? repItem("平均油耗", num(rep.fuel.drive.per100) + " L/100km") : ""}
             ${v.has_elec && rep.elec?.drive ? repItem("平均电耗", num(rep.elec.drive.per100) + " kWh/100km") : ""}
             ${v.has_elec && rep.home_share != null ? repItem("家充占比", num(rep.home_share * 100, 0) + "%") : ""}
-            ${rep.elec?.idle ? repItem("静置损耗", num(rep.elec.idle.amount, 1) + " kWh") : ""}
+            ${rep.elec?.idle ? repItem(isEstimatedOnlyIdle(rep.elec.idle) ? "估算静置损耗" : "静置损耗", num(rep.elec.idle.amount, 1) + " kWh") : ""}
           </div></div>
       </div></div>`);
   body.querySelectorAll("[data-mv]").forEach((b) => b.addEventListener("click", () => {
@@ -495,7 +528,7 @@ export async function yearPage({ params }) {
     <div class="grid-2 resp-2">
       ${d.best_month ? html`<div class="card highlight"><span class="tiny muted">跑得最多的月份</span><b class="num">${+d.best_month.month.slice(5)} 月 · ${km(d.best_month.mileage)} km</b></div>` : ""}
       ${top ? html`<div class="card highlight"><span class="tiny muted">${r.energy_cost_missing ? "已知金额最高的一笔" : "最贵的一笔"}</span><b>${top.type === "expense" ? EXPENSE_LABEL[top.category] + (top.title ? " · " + top.title : "") : { fuel: "加油", charge: "充电", snapshot: "快照附加费" }[top.kind]} · <span class="num">${money(top.paid_cents, { digits: 2 })}</span></b><span class="tiny muted">${fmtDate(top.occurred_at, { year: true })}</span></div>` : ""}
-      ${r.elec?.idle ? html`<div class="card highlight"><span class="tiny muted">全年静置损耗</span><b class="num">${num(r.elec.idle.amount, 1)} kWh</b><span class="tiny muted">约占用电 ${num((r.elec.idle.share || 0) * 100, 1)}%</span></div>` : ""}
+      ${r.elec?.idle ? html`<div class="card highlight"><span class="tiny muted">${isEstimatedOnlyIdle(r.elec.idle) ? "全年估算静置损耗" : "全年静置损耗"}</span><b class="num">${num(r.elec.idle.amount, 1)} kWh</b><span class="tiny muted">约占用电 ${num((r.elec.idle.share || 0) * 100, 1)}%</span></div>` : ""}
       ${r.home_share != null ? html`<div class="card highlight"><span class="tiny muted">家充占比</span><b class="num">${num(r.home_share * 100, 0)}%</b></div>` : ""}
     </div>`);
   for (const [side, label, iconName, unit, value, qtyMissing, qtyLabel] of [

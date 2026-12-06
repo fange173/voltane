@@ -39,6 +39,8 @@ test('VT-026: unusable combined segment never replaces the usable fuel segment',
   assert.deepEqual(dedupeSegments([unknown, fuel]), [unknown, fuel]);
   const usable = { ...unknown, status: 'ok', elec_per100: 5 };
   assert.deepEqual(dedupeSegments([usable, fuel]), [usable]);
+  const zeroIdle = { energy: 'elec', kind: 'idle', status: 'ok', start_id: 3, end_id: 4, idle_amount: 0 };
+  assert.deepEqual(dedupeSegments([zeroIdle]), []);
 });
 
 test('VT-033: opening a row dispatches once after rebinding', async () => {

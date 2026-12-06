@@ -33,8 +33,13 @@ export function navigate(path, { replace = false } = {}) {
     render();
     return;
   }
+  const samePath = path.split("?")[0] === location.pathname;
   history[replace ? "replaceState" : "pushState"]({}, "", path);
-  render();
+  if (!samePath && document.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    document.startViewTransition(() => render());
+  } else {
+    render();
+  }
 }
 
 export async function render() {

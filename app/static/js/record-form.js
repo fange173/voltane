@@ -60,7 +60,7 @@ function numField(name, label, unit, { ph = "", hint = "", mode = "decimal", cls
 }
 
 function levelField(name, label, { tone = "elec", hint = "" } = {}) {
-  return html`<div class="field level-field" data-f="${name}" data-tone="${tone}"><label>${label}<span class="lv-val num"></span></label>
+  return html`<div class="field level-field" data-f="${name}" data-tone="${tone}"><label>${label}<span class="lv-hint tiny muted"></span><span class="lv-val num"></span></label>
     <div class="level-row"><input type="range" min="0" max="100" step="5" value="0" class="lv-range unset" aria-label="${label}">
       <div class="input-wrap lv-num"><input class="input num" name="${name}" inputmode="decimal" placeholder="–"><span class="auto-tag hidden">自动</span><span class="unit">%</span></div></div>
     ${hint ? html`<span class="hint">${hint}</span>` : ""}</div>`;
@@ -964,9 +964,12 @@ function updateOdoDelta(form, st) {
   const { prev, next, soc } = formNeighbors(st, form.occurred_at.value);
   const socInput = form.soc_before_pct;
   if (socInput) {
-    socInput.placeholder = soc == null ? "–" : `上次 ${soc}`;
+    const lvField = socInput.closest(".level-field");
+    const lvHint = $(".lv-hint", lvField);
+    socInput.placeholder = soc == null ? "–" : `${soc}`;
     socInput.title = soc == null ? "" : `上次记录后的电量 ${soc}%`;
-    const rg = $(".lv-range", socInput.closest(".level-field"));
+    if (lvHint) lvHint.textContent = soc == null ? "" : `上次 ${soc}%`;
+    const rg = $(".lv-range", lvField);
     if (rg && rg.classList.contains("unset") && socInput.value === "") {
       const ref = soc ?? 0;
       rg.value = ref;
