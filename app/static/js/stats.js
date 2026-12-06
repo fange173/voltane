@@ -17,11 +17,15 @@ async function loadStats(body, url, renderFn) {
   const reqId = ++statsReqId;
   const key = `${state.user?.id || 0}:${url}`;
   const cached = statsCache.get(key);
+  const cachedJson = cached ? JSON.stringify(cached) : "";
   if (cached) renderFn(cached);
   try {
     const d = await api(url);
     statsCache.set(key, d);
-    if (reqId === statsReqId && body.isConnected !== false) renderFn(d);
+    if (reqId === statsReqId && body.isConnected !== false) {
+      if (cached && JSON.stringify(d) === cachedJson) return;
+      renderFn(d);
+    }
   } catch (e) {
     if (reqId === statsReqId && body.isConnected !== false && !cached) {
       body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));

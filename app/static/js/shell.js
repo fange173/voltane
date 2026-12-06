@@ -312,7 +312,7 @@ export function setNav(key) {
   $$("[data-nav]", nav).forEach((a) => a.classList.toggle("on", a.dataset.nav === bottomKey));
   const idx = [...nav.children].filter((c) => !c.classList.contains("nav-ind")).findIndex((c) => c.classList.contains("on"));
   if (idx < 0) delete nav.dataset.idx;
-  else {
+  else if (String(idx) !== nav.dataset.idx) {
     nav.dataset.idx = idx;
     nav.style.setProperty("--nav-idx", idx);
   }

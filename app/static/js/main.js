@@ -2,7 +2,7 @@
 import { homePage } from "./home.js";
 import { startOutbox } from "./outbox.js";
 import { fallback, navigate, onBeforeRender, render, route, startRouter } from "./router.js";
-import { buildShell, refreshChrome } from "./shell.js";
+import { buildShell, refreshChrome, setNav } from "./shell.js";
 import { applyTheme, loadVehicles, setVehicle, state } from "./state.js";
 import { toast } from "./ui.js";
 import { api, setUnauthorizedHandler, store } from "./util.js";
@@ -38,7 +38,9 @@ route("/new/:kind", async ({ params }) => {
   setTimeout(() => openRecordForm({ kind: params.kind === "charge" ? "charge" : params.kind }), 300);
 });
 fallback(() => navigate("/", { replace: true }));
-onBeforeRender(() => {});
+onBeforeRender((r) => {
+  if (r?.meta?.nav) setNav(r.meta.nav);
+});
 
 async function enter(user, { joined = false, vehicles = null } = {}) {
   state.user = user;

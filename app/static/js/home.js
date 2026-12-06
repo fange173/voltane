@@ -32,6 +32,7 @@ export async function homePage() {
   const cacheKey = (vv, range) => `home-cache-${state.user?.id || 0}-${vv.id}-${vv.has_fuel ? 1 : 0}${vv.has_elec ? 1 : 0}-${range}`;
   const initRange = pref("home_range", "month");
   let hasRendered = false;
+  let renderedJson = "";
   const cached = store.get(cacheKey(v, initRange), null);
   listen("data-changed", () => load());
   listen("vehicle-changed", () => homePage());
@@ -45,7 +46,10 @@ export async function homePage() {
       const d = await api(`/api/stats/overview?vehicle_id=${vv.id}&range=${range}`);
       store.set(cacheKey(vv, range), d);
       if (isCurrent()) {
+        const nextJson = JSON.stringify(d);
+        if (hasRendered && nextJson === renderedJson) return;
         hasRendered = true;
+        renderedJson = nextJson;
         render(el, vv, d, load);
       }
     } catch (e) {
@@ -57,6 +61,7 @@ export async function homePage() {
   };
   if (cached) {
     hasRendered = true;
+    renderedJson = JSON.stringify(cached);
     render(el, v, cached, load);
   } else {
     el.innerHTML = String(skeleton(4, 120));
