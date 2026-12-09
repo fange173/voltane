@@ -408,6 +408,24 @@ def test_in_progress_charge_not_counted(vehicle):
     assert len(ov["in_progress"]) == 1
 
 
+def test_edit_ongoing_charge_then_explicitly_finish(vehicle):
+    c = vehicle
+    base = dict(vehicle_id=c.vid, kind="charge", status="in_progress", occurred_at="2099-05-06T10:00",
+                odometer_km=2000, charge_type="home", soc_before_pct=25)
+    created = c.post("/api/records", json=base).json()["record"]
+    url = "/api/records/" + str(created["id"])
+    overview = f"/api/stats/overview?vehicle_id={c.vid}"
+    edited = c.put(url, json={**base, "note": "gltest_充电中更正备注", "version": created["version"]})
+    assert edited.status_code == 200 and edited.json()["record"]["status"] == "in_progress"
+    stats = c.get(overview).json()
+    assert stats["record_count"] == 0 and [r["id"] for r in stats["in_progress"]] == [created["id"]]
+    finished = c.put(url, json={**base, "status": "done", "charge_kwh": 12.5, "soc_after_pct": 80,
+                               "version": edited.json()["record"]["version"]})
+    assert finished.status_code == 200 and finished.json()["record"]["status"] == "done"
+    stats = c.get(overview).json()
+    assert stats["record_count"] == 1 and stats["in_progress"] == []
+
+
 def test_signup_requires_setting(admin, vehicle):
     inv = vehicle.post(f"/api/vehicles/{vehicle.vid}/invites", json={"role": "viewer", "allow_signup": True}).json()
     from fastapi.testclient import TestClient

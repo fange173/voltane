@@ -244,6 +244,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
   };
 
   form.innerHTML = String(html`
+    ${record?.status === "in_progress" && kind === "charge" && !finish ? html`<p class="callout">这笔记录仍在充电中。保存修改不会结束充电，也不会计入能耗。</p>` : ""}
     ${kind === "charge" && !record ? html`<div class="callout" data-start-charge>${raw(icon("plug", 18))}<span class="grow">正在充电？先记开始，拔枪时再补结束</span><button type="button" class="btn btn-sm btn-soft">开始充电</button></div>` : ""}
     ${kind === "snapshot" ? html`<p class="hint-text">${raw(icon("info", 16))}出发前、长时间停车前后记一下，可以把哨兵等静置耗电单独统计出来。电量和油量记得哪个填哪个，不确定的留空。</p>` : ""}
     ${!record && p?.last ? html`<div class="row between"><span class="tiny muted">上次：${fmtDate(p.last.occurred_at)} ${p.last.place_name || ""}</span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
@@ -289,7 +290,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
   const saveLabel = state.offlineOnly ? "保存到本机" : st.queuedItem ? "保存并重试" : finish ? "结束充电" : "保存";
   ctx.setFoot(String(html`${!record ? html`<button type="button" class="btn btn-ghost" data-again>${state.offlineOnly ? "存到本机并再记" : "保存并再记"}</button>` : ""}
     <button type="button" class="btn btn-primary grow" data-save>${raw(icon("check", 18))}${saveLabel}</button>`));
-  $("[data-save]", ctx.foot).onclick = (e) => save(form, ctx, v, st, { record, again: false, btn: e.currentTarget });
+  $("[data-save]", ctx.foot).onclick = (e) => save(form, ctx, v, st, { record, finish, again: false, btn: e.currentTarget });
   const again = $("[data-again]", ctx.foot);
   if (again) again.onclick = (e) => save(form, ctx, v, st, { record, again: true, btn: e.currentTarget });
   const sc = $("[data-start-charge] button", form);
@@ -1038,7 +1039,11 @@ function updateOdoDelta(form, st) {
 
 /* ---------- 保存 ---------- */
 
-function collect(form, v, st, { startOnly = false } = {}) {
+export function recordStatusOnSave(kind, previousStatus, { startOnly = false, finish = false } = {}) {
+  return kind === "charge" && (startOnly || (previousStatus === "in_progress" && !finish)) ? "in_progress" : "done";
+}
+
+function collect(form, v, st, { startOnly = false, finish = false } = {}) {
   const kind = st.kind;
   const trip = form.trip_mode?.checked;
   let odo = form.odo_unknown?.checked ? null : toNum(form.odometer_km.value);
@@ -1053,7 +1058,7 @@ function collect(form, v, st, { startOnly = false } = {}) {
   const b = {
     vehicle_id: v.id,
     kind,
-    status: startOnly ? "in_progress" : "done",
+    status: recordStatusOnSave(kind, st.record?.status, { startOnly, finish }),
     occurred_at: form.occurred_at.value || localISO(),
     odometer_km: odo,
     odometer_estimated: odo == null,
@@ -1130,11 +1135,11 @@ function draftReceipt(v, st) {
   };
 }
 
-async function save(form, ctx, v, st, { record, again = false, startOnly = false, btn }) {
+async function save(form, ctx, v, st, { record, again = false, startOnly = false, finish = false, btn }) {
   if (st.submitting) return;
   const errEl = $(".form-error", form);
   if (state.user?.id !== st.ownerId) { errEl.textContent = "账号已切换，未提交"; return; }
-  const body = collect(form, v, st, { startOnly: startOnly || st.queuedItem?.body.status === "in_progress" });
+  const body = collect(form, v, st, { startOnly, finish });
   const err = validate(form, body, st);
   errEl.textContent = err;
   if (err) return;
@@ -1164,7 +1169,7 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
     if (outcome.local) { finishLocalSave(ctx, st.kind, v, again, outcome.message); return; }
     const res = outcome.result;
     maybeSuggestPlace(v, body);
-    afterSave(res, record, startOnly);
+    afterSave(res, record);
     if (again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing")) {
       ctx.close(true);
       setTimeout(() => openRecordForm({ kind: st.kind, vehicle: v }), 220);
@@ -1214,12 +1219,12 @@ function maybeSuggestPlace(v, body) {
   }
 }
 
-function afterSave(res, record, startOnly) {
+function afterSave(res, record) {
   emit("data-changed");
   const r = res.record;
   for (const w of res.warnings || []) toast(w, { error: true, ms: 4500 });
-  if (startOnly) {
-    toast("已记下开始充电", { sub: "拔枪后在首页「充电中」卡片里补结束" });
+  if (r.status === "in_progress") {
+    toast(record ? "充电信息已更新，仍在充电中" : "已记下开始充电", { sub: "拔枪后在首页「充电中」卡片里补结束" });
     return;
   }
   const all = res.segments || [];
@@ -1243,7 +1248,7 @@ function afterSave(res, record, startOnly) {
     } });
   }
   if (!seg) {
-    const finished = record?.status === "in_progress";
+    const finished = record?.status === "in_progress" && r.status === "done";
     toast(finished ? "充电已结束" : record ? "已保存" : "已记录", { sub: finished && r.charge_kwh ? `本次 ${num(r.charge_kwh)} kWh · ${money(r.amount_cents)}` :
       res.changed_segments ? "相关能耗分段已重新计算" : "", actions });
     return;

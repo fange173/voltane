@@ -33,6 +33,16 @@ test('待同步项按车辆、类型、记录人和关键词筛选，不混入�
   assert.equal(localTimelineRows(entries,1,'fuel','油站')[0].pending,true);
 });
 
+test('普通编辑保留充电中，只有显式结束才完成；一次性记账仍直接完成', async () => {
+  const { recordStatusOnSave } = await import('../app/static/js/record-form.js');
+  assert.equal(recordStatusOnSave('charge',null,{startOnly:true}), 'in_progress');
+  assert.equal(recordStatusOnSave('charge','in_progress'), 'in_progress');
+  assert.equal(recordStatusOnSave('charge','in_progress',{finish:true}), 'done');
+  assert.equal(recordStatusOnSave('charge',null), 'done');
+  assert.equal(recordStatusOnSave('charge','done'), 'done');
+  assert.equal(recordStatusOnSave('fuel',null), 'done');
+});
+
 test('VT-019: tariff respects midnight and fractional minutes', async () => {
   const { tariffAmount } = await import('../app/static/js/record-form.js');
   const rates = { tou_tariff: [{ from: '12:00', to: '00:00', price: 1 }, { from: '00:00', to: '12:00', price: 2 }] };
