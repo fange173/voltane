@@ -306,8 +306,8 @@ export function monthSummary(arr, mk, { partial = false } = {}) {
   const subtotal = money(cents, { digits: 2 });
   const parts = missing ? [hasAmount ? `已知 ${subtotal}，${missing} 笔未填` : "金额未填"]
     : hasAmount ? [subtotal] : [];
-  if (fuel) parts.push(num(fuel, 1) + "L");
-  if (kwh) parts.push(num(kwh, 0) + "kWh");
+  if (fuel) parts.push(num(fuel) + "L");
+  if (kwh) parts.push(num(kwh) + "kWh");
   if (mk != null) {
     if (mk > 0) parts.push(km(mk) + "km");
   } else if (odos.length > 1) parts.push(km(Math.max(...odos) - Math.min(...odos)) + "km");
@@ -366,18 +366,21 @@ export async function openDetail(type, id, { focusSegment = null } = {}) {
   });
 }
 
-function detailHtml(d, v, focusSegment = null) {
+export function detailHtml(d, v, focusSegment = null) {
   const cents = d.amount_cents;
   const kv = [];
   const add = (k, val) => val != null && val !== "" && kv.push([k, val]);
   add("时间", fmtDate(d.occurred_at, { time: true, year: true, week: true }));
-  add("里程", d.odometer_km != null ? (d.odometer_estimated ? "估算 " : "") + km(d.odometer_km) + " km" : "未填（按前后记录推算）");
+  if (d.odometer_km != null) add("里程", (d.odometer_estimated ? "估算 " : "") + km(d.odometer_km) + " km");
+  else if (d.type !== "expense") add("里程", "未填（按前后记录推算）");
   if (d.type === "expense") {
     add("分类", EXPENSE_LABEL[d.category]);
     add("名称", d.title);
     add("商家", d.vendor);
     for (const s of d.sub_items || []) add(s.name, money(s.cents));
-    if (d.period_start) add("保险期间", `${d.period_start} 至 ${d.period_end || "–"}`);
+    if (d.period_start && d.period_end) add("保险期间", `${d.period_start} 至 ${d.period_end}`);
+    else if (d.period_start) add("保险起期", d.period_start);
+    else if (d.period_end) add("保险止期", d.period_end);
   } else {
     if (d.kind === "fuel") {
       add("标号", gradeLabel(d.fuel_grade));

@@ -34,6 +34,9 @@ def test_reminders_keep_real_sources(vehicle):
     v = {"vehicle_id": c.vid}
     p = {**v, "category": "insurance", "amount_cents": 500, "occurred_at": "2098-01-01T09:00"}
     exp = c.post("/api/expenses", json={**p, "period_end": "2099-01-01"}).json()["expense"]
+    detail = c.get(f"/api/expenses/{exp['id']}").json()
+    source = next(r for r in c.get("/api/reminders", params=v).json() if r["template_key"] == "insurance")
+    assert detail["period_start"] is None and detail["period_end"] == source["due_date"] == "2099-01-01"
     older = c.post("/api/expenses", json={**p, "period_end": "2098-06-01"}).json()
     assert older["insurance_reminder"]["due_date"] == "2099-01-01"
     assert c.put(f"/api/expenses/{exp['id']}", json=p).json()["insurance_reminder"]["due_date"] == "2098-06-01"

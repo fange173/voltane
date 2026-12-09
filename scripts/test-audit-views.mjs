@@ -43,6 +43,25 @@ test('普通编辑保留充电中，只有显式结束才完成；一次性记�
   assert.equal(recordStatusOnSave('fuel',null), 'done');
 });
 
+test('费用详情显示实际填写的保险日期，无日期时不推断期间', async () => {
+  const { detailHtml } = await import('../app/static/js/records.js');
+  const start = '2098-05-07', end = '2099-05-06';
+  const detail = (period_start, period_end) => String(detailHtml({ type: 'expense', category: 'insurance',
+    occurred_at: '2098-05-01T10:00', amount_cents: 12850, period_start, period_end }, null));
+  assert.ok(detail(null, end).includes('<span>保险止期</span><span>' + end + '</span>'));
+  assert.ok(detail(start, null).includes('<span>保险起期</span><span>' + start + '</span>'));
+  assert.ok(detail(start, end).includes('<span>保险期间</span><span>' + start + ' 至 ' + end + '</span>'));
+  assert.doesNotMatch(detail(null, null), /保险(期间|起期|止期)/);
+  assert.doesNotMatch(detail(null, end), /按前后记录推算/);
+});
+
+test('月小计与单笔数量保留相同精度，不把12.5度显示成13度', async () => {
+  const { monthSummary } = await import('../app/static/js/records.js');
+  assert.equal(monthSummary([{ kind: 'charge', charge_kwh: 12.5, amount_cents: 0 }]), '¥0.00 · 12.5kWh');
+  assert.equal(monthSummary([{ kind: 'fuel', fuel_liters: 8.75, amount_cents: 0 },
+    { kind: 'charge', charge_kwh: 0.25, amount_cents: 0 }]), '¥0.00 · 8.75L · 0.25kWh');
+});
+
 test('VT-019: tariff respects midnight and fractional minutes', async () => {
   const { tariffAmount } = await import('../app/static/js/record-form.js');
   const rates = { tou_tariff: [{ from: '12:00', to: '00:00', price: 1 }, { from: '00:00', to: '12:00', price: 2 }] };
