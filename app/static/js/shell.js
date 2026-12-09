@@ -2,8 +2,8 @@
 import { icon } from "./icons.js";
 import { currentRoute, navigate } from "./router.js";
 import { ENERGY_LABEL, canEdit, currentVehicle, on, setVehicle, state } from "./state.js";
-import { avatar, sheet } from "./ui.js";
-import { $, $$, api, esc, html, raw } from "./util.js";
+import { avatar, sheet, toastError } from "./ui.js";
+import { $, $$, api, esc, html, raw, visibleTiming } from "./util.js";
 
 const NAV = [
   { key: "home", href: "/", label: "概览", ico: "home" },
@@ -364,7 +364,7 @@ export function resetView() {
 
 export async function updateBell() {
   try {
-    const r = await api("/api/reminders/due");
+    const r = await api("/api/reminders/due?count_only=true", {headers: {"X-Voltane-Account": String(state.user.id)}});
     state.dueCount = r.count;
   } catch {
     return;
@@ -410,6 +410,7 @@ export function openVehicleSwitcher() {
 
 /** 「＋」面板：按车型只显示可用的补能类型。 */
 export async function openQuickAdd() {
+  const opened = performance.now();
   const v = currentVehicle();
   if (!v) return navigate("/vehicles/new");
   if (!canEdit(v)) {
@@ -417,7 +418,6 @@ export async function openQuickAdd() {
     toast(v.is_archived ? "车辆已归档，只能查看" : "你在这辆车是「只看」角色");
     return;
   }
-  const { openRecordForm } = await import("./record-form.js");
   const tiles = [];
   if (v.has_fuel) tiles.push(["fuel", "fuel", "加油", "满到满算油耗"]);
   if (v.has_elec) tiles.push(["charge", "elec", "充电", "支持分两步记"]);
@@ -432,11 +432,20 @@ export async function openQuickAdd() {
           <span class="ico ${tone}">${icon(k === "fuel" ? "fuel" : k === "charge" ? "bolt" : k === "expense" ? "receipt" : "gauge")}</span>
           <span><b>${label}</b><br><small>${sub}</small></span></button>`)
         .join("")}</div>`;
-      body.addEventListener("click", (e) => {
+      visibleTiming("quick-add-visible", opened, () => body.isConnected);
+      let opening = false;
+      body.addEventListener("click", async (e) => {
         const b = e.target.closest("[data-k]");
-        if (!b) return;
-        ctx.close();
-        setTimeout(() => openRecordForm({ kind: b.dataset.k }), 180);
+        if (!b || opening) return;
+        opening = true;
+        const started = performance.now();
+        try {
+          const { openRecordForm } = await import("./record-form.js");
+          if (!body.isConnected || ctx.root.querySelector(".sheet.closing")) return;
+          ctx.close();
+          if (currentVehicle()?.id === v.id && canEdit()) openRecordForm({ kind: b.dataset.k, started, opened });
+        } catch (err) { toastError(err); }
+        finally { opening = false; }
       });
     },
   });

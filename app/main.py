@@ -6,13 +6,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import re
+import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -117,47 +117,52 @@ for r in (auth.router, vehicles.router, records.router, expenses.router, stats.r
 
 # ---------- 静态资源 ----------
 
-_css_cache: dict = {}
-_html_cache: dict = {}
+# One coherent snapshot per process/release. Relative ES imports (including lazy
+# imports) stay inside the same content-addressed directory, even across deploys.
+def _assets():
+    files = {f"js/{p.name}": p.read_bytes() for p in sorted(JS_DIR.glob("*.js"))}
+    files["style.css"] = b"\n".join(p.read_bytes() for p in sorted(CSS_DIR.glob("*.css")))
+    for name in ("icon.svg", "icon-192.png", "manifest.webmanifest"):
+        files[name] = (STATIC_DIR / name).read_bytes()
+    template = (STATIC_DIR / "index.html").read_bytes()
+    worker = (STATIC_DIR / "sw.js").read_bytes()
+    digest = hashlib.sha256(template + b"\0" + worker)
+    for name, data in sorted(files.items()):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    version = digest.hexdigest()[:24]
+    prefix = f"/static/v/{version}/"
+    files["shell.html"] = template.replace(b"__ASSET_BASE__/", prefix.encode())
+    sw = worker.decode().replace('"__CACHE_NAME__"', json.dumps("voltane-shell-" + version))
+    sw = sw.replace('"__ASSET_LIST__"', json.dumps([prefix + name for name in files]))
+    return version, files, sw
 
 
-def _css_bundle() -> tuple[str, str]:
-    """样式按 css/NN-*.css 拆分，按文件名顺序拼接成一个请求，零构建。"""
-    parts = sorted(CSS_DIR.glob("*.css"))
-    key = ":".join(f"{p.name}={p.stat().st_mtime_ns}" for p in parts)
-    if _css_cache.get("key") != key:
-        _css_cache["css"] = "\n".join(f"/* ==== {p.name} ==== */\n{p.read_text(encoding='utf-8')}" for p in parts)
-        _css_cache["etag"] = '"' + hashlib.sha1(key.encode()).hexdigest()[:16] + '"'
-        _css_cache["key"] = key
-    return _css_cache["css"], _css_cache["etag"]
+ASSET_VERSION, ASSETS, WORKER = _assets()
+_CSS_TAG = '"' + hashlib.sha256(ASSETS["style.css"]).hexdigest()[:24] + '"'
+_TYPES = {".js": "text/javascript", ".css": "text/css", ".html": "text/html",
+          ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json"}
 
 
-def _asset_version() -> str:
-    files = list(CSS_DIR.glob("*.css")) + list(JS_DIR.glob("*.js")) + [STATIC_DIR / "index.html"]
-    return str(max(f.stat().st_mtime_ns for f in files))[-10:]
-
-
-def _spa_html() -> str:
-    """把 index.html 里的 ?v= 换成静态资源的最新修改时间，部署后自动破缓存。"""
-    ver = _asset_version()
-    if _html_cache.get("ver") != ver:
-        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        _html_cache["html"] = re.sub(r"\?v=[^\"']*", f"?v={ver}", html)
-        _html_cache["ver"] = ver
-    return _html_cache["html"]
+@app.get("/static/v/{version}/{asset:path}")
+def versioned_asset(version: str, asset: str):
+    if version != ASSET_VERSION or asset not in ASSETS:
+        raise HTTPException(404, "此资源版本不可用，请刷新")
+    return Response(ASSETS[asset], media_type=_TYPES[Path(asset).suffix],
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @app.get("/static/style.css")
 def style_css(request: Request):
-    css, etag = _css_bundle()
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=304, headers={"ETag": etag})
-    cc = "public, max-age=31536000, immutable" if request.query_params.get("v") else "no-cache"
-    return Response(css, media_type="text/css", headers={"ETag": etag, "Cache-Control": cc})
+    # Old shells still use this URL. Keep their conditional requests inexpensive too.
+    headers = {"Cache-Control": "no-cache", "ETag": "W/" + _CSS_TAG, "Vary": "Accept-Encoding"}
+    tags = {part.strip().removeprefix("W/") for part in request.headers.get("if-none-match", "").split(",")}
+    if _CSS_TAG in tags or "*" in tags:
+        return Response(status_code=304, headers=headers)
+    return Response(ASSETS["style.css"], media_type="text/css", headers=headers)
 
 
 class NoCacheStatic(StaticFiles):
-    """JS 子模块按相对路径导入、不带版本号，必须每次协商缓存，保证和入口同批更新。"""
+    """旧版未带指纹的资源仍需重新验证。"""
 
     async def get_response(self, path, scope):
         resp = await super().get_response(path, scope)
@@ -166,13 +171,23 @@ class NoCacheStatic(StaticFiles):
         return resp
 
 
+@app.get("/static/index.html", include_in_schema=False)
+def legacy_html():
+    return HTMLResponse(ASSETS["shell.html"], headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/static/sw.js", include_in_schema=False)
+def legacy_worker():
+    return service_worker()
+
+
 app.mount("/static", NoCacheStatic(directory=STATIC_DIR), name="static")
 
 
 @app.get("/sw.js")
 def service_worker():
-    return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript",
-                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+    return Response(WORKER, media_type="application/javascript",
+                    headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 
 
 @app.get("/manifest.webmanifest")
@@ -189,4 +204,4 @@ def favicon():
 def spa(full_path: str):
     if full_path.startswith("api/"):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
-    return HTMLResponse(_spa_html(), headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(ASSETS["shell.html"], headers={"Cache-Control": "no-cache"})

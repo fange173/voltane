@@ -3,6 +3,7 @@ aggregate.py — 按时间范围汇总：里程、花费、能耗（按里程加
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -68,14 +69,14 @@ def _odo_at(obs: list[tuple], t: datetime, initial_odo: Optional[float]) -> floa
     first_t, first_o = obs[0]
     if t <= first_t:
         return initial_odo if (initial_odo is not None and initial_odo <= first_o) else first_o
-    prev_t, prev_o = obs[0]
-    for ot, oo in obs[1:]:
-        if t <= ot:
-            span = (ot - prev_t).total_seconds()
-            frac = (t - prev_t).total_seconds() / span if span > 0 else 1
-            return prev_o + (oo - prev_o) * frac
-        prev_t, prev_o = ot, oo
-    return prev_o
+    # (t,) sorts before all observations at t, preserving the first duplicate on an exact hit.
+    i = bisect_left(obs, (t,))
+    if i == len(obs):
+        return obs[-1][1]
+    prev_t, prev_o = obs[i - 1]
+    ot, oo = obs[i]
+    span = (ot - prev_t).total_seconds()
+    return prev_o + (oo - prev_o) * ((t - prev_t).total_seconds() / span if span > 0 else 1)
 
 
 def _mono(obs: list[tuple]) -> list[tuple]:
@@ -865,6 +866,10 @@ def cash_and_qty(led: Ledger, expenses: list[Exp], d0: date, d1: date) -> dict:
     }
 
 
+def energy_spend_per_km(cash, km):
+    return round(cash["energy_cents"] / 100 / km, 3) if km >= 1 and not cash["energy_cost_missing"] else None
+
+
 def period_report(led: Ledger, expenses: list[Exp], d0: date, d1: date, initial_odo=None) -> dict:
     obs, initial_odo = period_observations(led, expenses, initial_odo)
     km = mileage(obs, d0, d1, initial_odo)
@@ -876,7 +881,7 @@ def period_report(led: Ledger, expenses: list[Exp], d0: date, d1: date, initial_
         "mileage": km,
         "mileage_known": mileage_known(obs, d0, d1, initial_odo),
         **cash,
-        "energy_cost_per_km": round(cash["energy_cents"] / 100 / km, 3) if can_cost_per_km else None,
+        "energy_cost_per_km": energy_spend_per_km(cash, km),
         "total_cost_per_km": round(cash["amortized_cents"] / 100 / km, 3) if can_cost_per_km else None,
         "fuel": energy_totals(led.fuel_segments, d0, d1, obs) if led.params.has_fuel else None,
         "elec": energy_totals(led.elec_segments, d0, d1, obs) if led.params.has_elec else None,

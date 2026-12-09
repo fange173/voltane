@@ -28,7 +28,7 @@ jobs:
       - name: Frontend module smoke
         run: |
           node scripts/smoke-modules.mjs
-          node --test scripts/test-audit-views.mjs scripts/test-outbox.mjs scripts/test-offline-shell.mjs
+          node --test scripts/test-*.mjs
 
   docker:
     needs: [test]

@@ -1,13 +1,12 @@
 /* home.js — 概览：最近能耗、本期 KPI、快捷记录、待确认、提醒、提车至今、最近记录 */
-import { bindSparkTooltip, sparkline } from "./charts.js";
+import { bindSparkTooltip, sparkline } from "./sparkline.js";
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { listen, openQuickAdd, resetView, setAside, setNav, setTitle, view } from "./shell.js";
-import { canEdit, currentVehicle, emit, pref, savePref, state } from "./state.js";
-import { bindRows, itemRow, openDetail } from "./records.js";
-import { reminderRow } from "./reminders.js";
+import { canEdit, currentVehicle, emit, forgetVehicle, pref, savePref, state } from "./state.js";
+import { bindRows, itemRow, reminderRow, showDetail } from "./list-rows.js";
 import { HELP_CPK, MIN_CENTS, MIN_KM, avatar, bindSegmented, changeTag, emptyState, helpTip, qTag, skeleton, toast, toastError } from "./ui.js";
-import { $, $$, ago, api, durationText, esc, fixed, fmtDate, html, km, money, num, parseLocal, raw, store } from "./util.js";
+import { $, $$, ago, api, durationText, esc, fixed, fmtDate, html, km, money, num, parseLocal, raw, store, visibleTiming } from "./util.js";
 
 const RANGES = [["month", "本月"], ["30d", "近30天"], ["year", "今年"], ["all", "全部"]];
 let costScopeSaving = false;
@@ -29,38 +28,56 @@ const HINT = {
   need_more: "再多记几次就有结果了",
 };
 
-export async function homePage() {
+export async function homePage({ started = performance.now() } = {}) {
   resetView();
   setNav("home");
   setTitle("概览");
   const el = view();
   const v = currentVehicle();
   if (!v) return welcome(el);
-  const cacheKey = (vv, range) => `home-cache-${state.user?.id || 0}-${vv.id}-${vv.has_fuel ? 1 : 0}${vv.has_elec ? 1 : 0}-${range}`;
+  const owner = state.user;
+  const onPage = () => state.user === owner && location.pathname === "/" && currentVehicle()?.id === v.id;
+  const cacheKey = (vv, range) => `home-cache-${vv.cache_scope}:${range}`;
   const initRange = pref("home_range", "month");
   let hasRendered = false;
   let renderedJson = "";
-  const cached = store.get(cacheKey(v, initRange), null);
-  listen("data-changed", () => load());
+  const cacheAllowed = Boolean(owner?.id && v.cache_scope && !owner.must_change_password);
+  const cached = cacheAllowed ? store.get(cacheKey(v, initRange), null) : null;
+  let asideDirty = true;
+  listen("data-changed", () => { asideDirty = true; load(); });
   listen("vehicle-changed", () => homePage());
-  const load = async () => {
+  const load = async (since = performance.now()) => {
     const vv = currentVehicle();
     if (!vv) return;
     const range = pref("home_range", "month");
     const id = ++overviewRequestId;
-    const isCurrent = () => id === overviewRequestId && location.pathname === "/" && currentVehicle()?.id === vv.id;
+    const isCurrent = () => id === overviewRequestId && onPage();
     try {
-      const d = await api(`/api/stats/overview?vehicle_id=${vv.id}&range=${range}`);
-      store.set(cacheKey(vv, range), d);
+      const d = await api(`/api/stats/overview?vehicle_id=${vv.id}&range=${range}`, {
+        headers: owner?.id ? { "X-Voltane-Account": String(owner.id) } : {},
+      });
       if (isCurrent()) {
         const nextJson = JSON.stringify(d);
-        if (hasRendered && nextJson === renderedJson) return;
-        hasRendered = true;
-        renderedJson = nextJson;
-        render(el, vv, d, load);
+        if (!hasRendered || nextJson !== renderedJson) {
+          if (cacheAllowed) store.set(cacheKey(vv, range), d);
+          hasRendered = true;
+          renderedJson = nextJson;
+          render(el, vv, d, load);
+        }
+        visibleTiming("home-current-visible", since, isCurrent);
+        if (asideDirty) {
+          asideDirty = false;
+          renderAside(vv, owner);
+        }
       }
     } catch (e) {
       if (isCurrent()) {
+        if (e.status === 403 || e.status === 404) {
+          el.replaceChildren();
+          setAside(null);
+          forgetVehicle(vv.id);
+          return;
+        }
         if (hasRendered) toastError(e);
         else el.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
       }
@@ -70,10 +87,11 @@ export async function homePage() {
     hasRendered = true;
     renderedJson = JSON.stringify(cached);
     render(el, v, cached, load);
+    visibleTiming("home-cached-visible", started, onPage);
   } else {
     el.innerHTML = String(skeleton(4, 120));
   }
-  await load();
+  await load(started);
 }
 
 function welcome(el) {
@@ -165,9 +183,10 @@ function render(el, v, d, reload) {
     openRecordForm({ record: { ...r, type: "record" }, vehicle: v, finish: true });
   }));
   $("[data-hero-action]", el)?.addEventListener("click", async (e) => {
+    const started = performance.now();
     const k = e.currentTarget.dataset.heroAction;
     const { openRecordForm } = await import("./record-form.js");
-    openRecordForm({ kind: k });
+    openRecordForm({ kind: k, started });
   });
   bindPending($(".home-grid", el), v, d.pending);
   $("#history-hide", el)?.addEventListener("click", () => {
@@ -180,7 +199,6 @@ function render(el, v, d, reload) {
     const k = box.dataset.sparkKey;
     bindSparkTooltip(box, d.spark?.[k], k === "fuel" ? "L" : "kWh");
   });
-  renderAside(v);
 }
 
 function chargingCard(r) {
@@ -408,7 +426,7 @@ function bindPending(el, v, items) {
     if (!t) return;
     e.preventDefault();
     try {
-      if (t.dataset.open) return openDetail("record", +t.dataset.open);
+      if (t.dataset.open) return showDetail("record", +t.dataset.open);
       if (t.dataset.dismiss) {
         await api(`/api/vehicles/${v.id}/hints/dismiss`, { method: "POST", body: { key: t.dataset.dismiss } });
         const card = t.closest(".pending-card");
@@ -459,11 +477,13 @@ export function historyCard(v, h) {
   </div>`;
 }
 
-async function renderAside(v) {
+let asideRequest = 0;
+async function renderAside(v, owner) {
+  const id = ++asideRequest;
   if (window.innerWidth < 1280) return;
   try {
-    const acts = await api(`/api/vehicles/${v.id}/activity?limit=12`);
-    if (location.pathname !== "/" || currentVehicle()?.id !== v.id) return;
+    const acts = await api(`/api/vehicles/${v.id}/activity?limit=12`, {headers: {"X-Voltane-Account": String(owner?.id)}});
+    if (id !== asideRequest || state.user !== owner || location.pathname !== "/" || currentVehicle()?.id !== v.id) return;
     setAside(acts.length ? html`<div class="aside-title">最近动态</div>
       <div class="activity">${acts.map((a) => html`<div class="act-item">${avatar(a.user, "sm")}<div class="grow"><div class="small">${a.summary}</div><div class="tiny muted">${a.user?.name || ""} · ${ago(a.created_at)}</div></div></div>`)}</div>` : null);
   } catch {

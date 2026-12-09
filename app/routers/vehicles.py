@@ -3,6 +3,7 @@ vehicles.py — 车辆、新车向导、成员与邀请、动态、k 值、数�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from datetime import date, datetime, timedelta
@@ -13,8 +14,8 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from app.access import ROLE_LABEL, owner_count, require_vehicle
-from app.auth import get_current_user, user_brief
+from app.access import ROLE_LABEL, owner_count, read_snapshot, require_vehicle
+from app.auth import get_current_user, user_brief, user_to_dict
 from app.constants import TEMPLATE_BY_KEY, norm_charge_type
 from app.database import (
     ActivityLog,
@@ -138,13 +139,37 @@ def _vehicle_list_item(db: Session, v: Vehicle, role: str) -> dict:
     return d
 
 
-@router.get("/vehicles")
-def list_vehicles(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.execute(
-        select(Vehicle, VehicleMember.role).join(VehicleMember, VehicleMember.vehicle_id == Vehicle.id)
-        .where(VehicleMember.user_id == user.id).order_by(Vehicle.is_archived, Vehicle.id)
-    ).all()
-    return [_vehicle_list_item(db, v, role) for v, role in rows]
+def _visible_vehicles(db: Session, user: User, *, web=False):
+    ids = select(VehicleMember.vehicle_id).where(VehicleMember.user_id == user.id)
+    members = (select(VehicleMember.vehicle_id, func.count().label("member_count")).where(VehicleMember.vehicle_id.in_(ids))
+               .group_by(VehicleMember.vehicle_id).subquery())
+    latest = (select(Record.vehicle_id, func.max(Record.odometer_km).label("odo"))
+              .where(Record.vehicle_id.in_(ids), Record.deleted_at.is_(None)).group_by(Record.vehicle_id).subquery())
+    query = (select(Vehicle, VehicleMember.role, members.c.member_count, latest.c.odo, VehicleMember.joined_at)
+             .join(VehicleMember, VehicleMember.vehicle_id == Vehicle.id)
+             .join(members, members.c.vehicle_id == Vehicle.id).outerjoin(latest, latest.c.vehicle_id == Vehicle.id)
+             .where(VehicleMember.user_id == user.id).order_by(Vehicle.is_archived, Vehicle.id))
+    result = []
+    for v, role, count, odo, joined in db.execute(query):
+        item = {**vehicle_dict(v, role), "member_count": count, "latest_odo": odo}
+        if web:
+            # Membership recreation, account reset or ID reuse must not revive an old home snapshot.
+            grant = [user.id, str(user.created_at), user.credentials_version, v.id, str(v.created_at),
+                     str(joined), role, v.energy_type, v.is_archived]
+            item["cache_scope"] = hashlib.sha256(json.dumps(grant).encode()).hexdigest()[:32]
+        result.append(item)
+    return result
+
+
+@router.get("/vehicles", dependencies=[Depends(read_snapshot)])
+def list_vehicles(user: User = Depends(get_current_user), db: Session = Depends(get_db), web: bool = False):
+    return _visible_vehicles(db, user, web=web)
+
+
+@router.get("/bootstrap", dependencies=[Depends(read_snapshot)])
+def bootstrap(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Identity and visible vehicles from the same authenticated request; never cached."""
+    return {"user": user_to_dict(user), "vehicles": _visible_vehicles(db, user, web=True)}
 
 
 @router.post("/vehicles")

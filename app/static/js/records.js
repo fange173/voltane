@@ -1,7 +1,7 @@
 /* records.js — 时间线（记录 + 费用）、条目渲染、详情面板（含能耗算式与段标签） */
-import { CATEGORY_ICON, icon } from "./icons.js";
-import { confirmDuplicate, pending } from "./outbox.js";
-import { navigate } from "./router.js";
+import { icon } from "./icons.js";
+import { pending } from "./outbox.js";
+import { currentRoute, navigate } from "./router.js";
 import { listen, resetView, setNav, setTitle, view } from "./shell.js";
 import {
   chargeLabel,
@@ -11,105 +11,17 @@ import {
   canEdit,
   currentVehicle,
   emit,
+  forgetVehicle,
   fuelLevelText,
   gradeLabel,
   state,
 } from "./state.js";
 import { avatar, confirmDialog, emptyState, helpTip, qTag, sheet, skeleton, toast, toastError } from "./ui.js";
-import { $, $$, api, debounce, esc, fixed, fmtDate, html, km, money, num, raw, relDay } from "./util.js";
+import { $, $$, api, debounce, esc, fixed, fmtDate, html, km, money, num, raw, visibleTiming } from "./util.js";
 
-/* ---------- 条目 ---------- */
-
-export function itemTitle(it) {
-  if (it.type === "expense") return (EXPENSE_LABEL[it.category] || "费用") + (it.title ? ` · ${it.title}` : "");
-  if (it.kind === "fuel") return `${gradeLabel(it.fuel_grade) || "加油"} ${it.fuel_liters != null ? num(it.fuel_liters) + "L" : ""}`.trim();
-  if (it.kind === "charge") {
-    if (it.status === "in_progress") return `${chargeLabel(it.charge_type) || "充电"} · 充电中`;
-    return `${chargeLabel(it.charge_type) || "充电"} ${it.charge_kwh != null ? num(it.charge_kwh) + "kWh" : ""}`.trim();
-  }
-  const parts = [];
-  if (it.soc_before_pct != null) parts.push(`电 ${num(it.soc_before_pct, 0)}%`);
-  if (it.fuel_level_before_pct != null) parts.push(`油 ${fuelLevelText(it.fuel_level_before_pct, state.vehicles.find((x) => x.id === it.vehicle_id))}`);
-  const tagText = it.snapshot_tag === "other" || !it.snapshot_tag ? "状态快照" : (SNAPSHOT_TAGS[it.snapshot_tag] || "状态快照");
-  return `${tagText}${parts.length ? " · " + parts.join(" ") : ""}`;
-}
-
-export function itemIcon(it) {
-  if (it.type === "expense") return raw(`<span class="ico expense">${icon(CATEGORY_ICON[it.category] || "receipt", 20)}</span>`);
-  const map = { fuel: ["fuel", "fuel"], charge: ["elec", "bolt"], snapshot: ["snapshot", "gauge"] };
-  const [tone, ic] = map[it.kind];
-  return raw(`<span class="ico ${tone}">${icon(ic, 20)}</span>`);
-}
-
-function badgeHtml(b) {
-  const unit = b.energy === "elec" ? "kWh/百km" : b.energy === "combined" ? "L/百km 折合" : "L/百km";
-  if (b.kind === "idle" && b.per_day != null) {
-    if (b.per_day < 0.05 && !b.anomaly) return "";
-    return html`<span class="badge ${b.anomaly ? "warn" : ""}" title="静置耗电">${b.anomaly ? raw("●") : ""}${num(b.per_day)} kWh/天</span>`;
-  }
-  if (b.per100 == null) return "";
-  const cls = b.anomaly ? "warn" : b.energy === "fuel" ? "fuel" : "elec";
-  return html`<span class="badge ${cls}">${b.anomaly ? raw("●") : ""}${num(b.per100)} ${unit}${b.quality !== "A" ? "·估" : ""}</span>`;
-}
-
-/** 多人共用的车才显示记录人头像。 */
-function shared(vid) {
-  return (state.vehicles.find((v) => v.id === vid)?.member_count ?? 1) > 1;
-}
-
-export function itemRow(it, { showDate = true } = {}) {
-  const estimatedOdo = it.type === "record" && (it.odometer_estimated || it.odometer_km == null);
-  const sub = [];
-  if (showDate) sub.push(relDay(it.occurred_at, { week: false }) + " " + it.occurred_at.slice(11, 16));
-  else sub.push(it.occurred_at.slice(11, 16));
-  if (it.odometer_km != null && !it.odometer_estimated) sub.push(km(it.odometer_km) + " km");
-  if (it.place_name) sub.push(it.place_name);
-  if (it.type === "expense" && it.vendor) sub.push(it.vendor);
-  const cents = it.amount_cents;
-  const tags = [];
-  if (estimatedOdo) tags.push(html`<span class="badge warn">${it.odometer_km == null ? "里程未填" : "里程估算"}</span>`);
-  if (it.kind === "fuel" && it.fuel_is_full) tags.push(html`<span class="badge fuel">满</span>`);
-  if (it.source === "backfill" || it.source === "import") tags.push(raw(`<span class="src-ico" title="补录" aria-label="补录">${icon("history", 13)}</span>`));
-  if (it.source === "auto_fix") tags.push(html`<span class="badge warn">自动补</span>`);
-  if (it.pending) {
-    tags.push(html`<span class="badge warn">${it.duplicate ? "可能重复 · 点此核对" : "待同步"}</span>`);
-    if (it.error) sub.push(it.error);
-  }
-  const badges = (it.badges || []).map(badgeHtml).filter(Boolean);
-  return html`<button class="list-item rec-row ${it.pending ? "pending" : ""}" data-type="${it.type}" data-id="${it.id ?? ""}" data-duplicate="${it.duplicate ? it.client_id : ""}">
-    ${itemIcon(it)}
-    <span class="grow"><span class="rec-title"><span class="t">${itemTitle(it)}</span> ${tags}</span>
-      <span class="rec-sub">${sub.join(" · ")}</span></span>
-    <span class="rec-right">${cents != null ? html`<b class="num">${money(cents)}</b>` : it.kind === "snapshot" ? "" : html`<b class="faint">–</b>`}
-      <span class="row ${badges.length > 1 ? "multi" : ""}" style="gap:4px;justify-content:flex-end">${badges}${shared(it.vehicle_id) ? avatar(it.created_by, "sm") : ""}</span></span>
-  </button>`;
-}
-
-const boundRows = new WeakSet();
-
-/** 绑定列表点击 → 打开详情。 */
-export function bindRows(root) {
-  if (boundRows.has(root)) return;
-  boundRows.add(root);
-  root.addEventListener("click", (e) => {
-    const r = e.target.closest(".rec-row");
-    if (r?.dataset.duplicate) {
-      const id = r.dataset.duplicate;
-      const uid = state.user?.id;
-      const snapshot = pending(uid).find(it => it.body.client_id === id && it.duplicate);
-      if (!snapshot) return;
-      confirmDialog({ title: "这是一笔不同的记录吗？", message: "已有相似记录。确认是另一笔才保存；取消会保留待同步记录。", ok: "仍然保存" })
-        .then((yes) => yes && confirmDuplicate(id, uid, snapshot)).catch(toastError);
-      return;
-    }
-    if (r?.classList?.contains("pending")) {
-      import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
-      return;
-    }
-    if (!r || !r.dataset.id) return;
-    openDetail(r.dataset.type, +r.dataset.id);
-  });
-}
+import { bindRows as bindListRows, itemIcon, itemRow, itemTitle } from "./list-rows.js";
+export { itemIcon, itemRow, itemTitle };
+export const bindRows = (root) => bindListRows(root, openDetail);
 
 /* ---------- 时间线页 ---------- */
 
@@ -140,7 +52,7 @@ const FILTERS = [
 let savedFilter = "";
 let savedQuery = "";
 
-export async function recordsPage({ query: routeQuery } = {}) {
+export async function recordsPage({ query: routeQuery, started = performance.now() } = {}) {
   resetView();
   setNav("records");
   setTitle("记录");
@@ -183,97 +95,141 @@ export async function recordsPage({ query: routeQuery } = {}) {
   }, 300));
   const list = $("#rec-list");
   bindRows(list);
+  const owner = state.user?.id;
+  const live = () => list.isConnected && state.user?.id === owner && currentVehicle()?.id === v.id;
   let items = null;
   let remoteError = "";
   let next = null;
   let request = 0;
-  // 月份里程用统计接口的口径（按里程表插值分摊），和概览、里程页一致
   let monthKm = {};
-  const loadMonthKm = () => api(`/api/stats/mileage?vehicle_id=${v.id}`).then((r) => {
-    monthKm = Object.fromEntries((r.months || []).map((m) => [m.month, m.km]));
-    draw();
-  }).catch(() => {});
-  loadMonthKm();
+  const groups = new Map();
+  let pager, pendingCount = 0;
+  let firstPageStarted = started;
   const load = async (reset = false) => {
-    if (!list.isConnected) return;
+    if (!live()) return;
     const id = ++request;
     if (reset) {
       items = null;
+      monthKm = {};
+      if (id > 1) firstPageStarted = performance.now();
       next = null;
       list.innerHTML = String(skeleton(6, 64));
     }
-    const p = new URLSearchParams({ vehicle_id: v.id, limit: 60 });
+    const p = new URLSearchParams({ vehicle_id: v.id, limit: 60, compact: true });
     if (["fuel", "charge", "snapshot", "expense", "estimated", ESTIMATED_ODO].includes(filter)) p.set("kind", filter);
     if (filter === "mine") p.set("mine", "true");
     if (filter === "anomaly") p.set("anomaly", "true");
     if (query) p.set("q", query);
     if (next) p.set("cursor", next);
     try {
-      const r = await api("/api/records?" + p);
-      if (id !== request || !list.isConnected) return;
+      const r = await api("/api/records?" + p, { headers: { "X-Voltane-Account": String(owner) } });
+      if (id !== request || !live()) return;
+      const append = !reset && !!next && !!pager;
+      const wasPartial = !!next;
       remoteError = "";
-      items = (items || []).concat(r.items);
+      items ??= [];
+      for (const row of r.items) items.push(row);
+      Object.assign(monthKm, r.month_km);
       next = r.next;
-      draw();
+      if (append) {
+        addRows(r.items);
+        if (wasPartial !== !!next) groups.forEach(updateHead);
+        drawPager();
+      } else draw();
+      if (reset && items.length) visibleTiming("records-interactive", firstPageStarted, live);
     } catch (e) {
-      if (id === request && list.isConnected) {
+      if (id === request && live()) {
+        if (e.status === 403 || e.status === 404) {
+          list.replaceChildren();
+          forgetVehicle(v.id);
+          return;
+        }
         items ??= [];
         remoteError = e.message || "网络连接失败";
-        draw();
+        if (next && pager) drawPager(); else draw();
       }
     }
   };
-  const appendFeedback = localUnreadable => {
-    if (localUnreadable) {
+  function groupFor(m) {
+    if (groups.has(m)) return groups.get(m);
+    const section = document.createElement("section");
+    section.className = "month-group";
+    section.innerHTML = '<div class="month-head"><b></b><span></span></div><div class="card flush list"></div>';
+    section.querySelector("b").textContent = m.replace("-", " 年 ") + " 月";
+    // A pending entry may predate the entire next server page.
+    const after = [...groups.keys()].filter(key => key < m).sort().at(-1);
+    list.insertBefore(section, groups.get(after)?.section ?? pager);
+    const g = { m, section, head: section.querySelector(".month-head span"),
+      body: section.querySelector(".list"), values: [], pins: [] };
+    groups.set(m, g);
+    return g;
+  }
+  function updateHead(g) {
+    g.head.textContent = monthSummary(g.values, monthKm[g.m], { partial: Boolean(filter || query || next) });
+  }
+  function addRows(page, local = false) {
+    const months = new Map();
+    for (const it of page) {
+      const m = it.occurred_at.slice(0, 7);
+      if (!months.has(m)) months.set(m, []);
+      months.get(m).push(it);
+    }
+    for (const [m, added] of months) {
+      const g = groupFor(m);
+      for (const it of added) g.values.push(it);
+      let i = 0;
+      for (const pin of g.pins) {
+        const start = i;
+        while (i < added.length && added[i].occurred_at > pin.time) i++;
+        if (i > start) pin.node.insertAdjacentHTML("beforebegin", added.slice(start, i).map(it => String(itemRow(it))).join(""));
+      }
+      if (i < added.length) g.body.insertAdjacentHTML("beforeend", added.slice(i).map(it => String(itemRow(it))).join(""));
+      if (local) g.pins = Array.from(g.body.children, (node, j) => ({node, time: added[j].occurred_at}));
+      updateHead(g);
+    }
+  }
+  function drawPager() {
+    pager.replaceChildren();
+    if (remoteError) {
       const note = document.createElement("p");
       note.className = "callout warn";
-      note.textContent = "无法读取本机待同步记录，下方只显示服务器结果。请勿清除网站数据。";
-      list.prepend(note);
+      note.textContent = remoteError;
+      pager.appendChild(note);
     }
-    if (!remoteError) return;
-    const retry = document.createElement("button");
-    retry.className = "btn btn-block btn-ghost";
-    retry.textContent = next ? "重试加载下一页" : "重试读取服务器记录";
-    retry.onclick = () => { retry.disabled = true; load(!next); };
-    list.appendChild(retry);
-  };
-  const draw = () => {
-    if (!list.isConnected || !items) return;
+    if (remoteError || next) {
+      const b = document.createElement("button");
+      b.className = "btn btn-block btn-ghost";
+      b.textContent = remoteError ? (next ? "重试加载下一页" : "重试读取服务器记录") : "加载更多";
+      b.onclick = () => { b.disabled = true; load(!next); };
+      pager.appendChild(b);
+    } else if (items.length || pendingCount) {
+      const end = document.createElement("p");
+      end.className = "end-mark";
+      end.textContent = pendingCount ? "— 服务器 " + items.length + " 条 · 本机待同步 " + pendingCount + " 条 —"
+        : "— 共 " + items.length + " 条 —";
+      pager.appendChild(end);
+    }
+  }
+  function draw() {
+    if (!live() || !items) return;
     let entries = [], localUnreadable = false;
-    try { entries = pending(); } catch { localUnreadable = true; }
-    const pend = localTimelineRows(entries, v.id, filter, query);
-    const all = pend.concat(items).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
-    if (!all.length) {
-      list.innerHTML = String(emptyState({
-        ico: "list",
-        title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
-        text: remoteError ? "本机待同步记录仍可从上方入口查看" : filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
-      }));
-      appendFeedback(localUnreadable);
-      return;
-    }
-    const groups = new Map();
-    for (const it of all) {
-      const m = it.occurred_at.slice(0, 7);
-      if (!groups.has(m)) groups.set(m, []);
-      groups.get(m).push(it);
-    }
-    list.innerHTML = String(html`${remoteError ? html`<p class="callout warn">未能读取服务器记录：${remoteError}</p>` : ""}${[...groups].map(([m, arr]) => html`
-      <section class="month-group">
-        <div class="month-head"><b>${m.replace("-", " 年 ")} 月</b><span>${monthSummary(arr, monthKm[m], { partial: Boolean(filter || query || next) })}</span></div>
-        <div class="card flush list">${arr.map((it) => itemRow(it))}</div>
-      </section>`)}
-      ${remoteError ? "" : next ? html`<button class="btn btn-block btn-ghost" id="more">加载更多</button>` : html`<p class="end-mark">— ${pend.length ? "服务器 " + items.length + " 条 · 本机待同步 " + pend.length + " 条" : "共 " + all.length + " 条"} —</p>`}`);
-    appendFeedback(localUnreadable);
-    $("#more", list)?.addEventListener("click", (e) => {
-      e.currentTarget.disabled = true;
-      load();
-    });
-  };
-  listen("data-changed", () => {
-    load(true);
-    loadMonthKm();
-  });
+    try { entries = pending(owner); } catch { localUnreadable = true; }
+    const local = localTimelineRows(entries, v.id, filter, query).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
+    pendingCount = local.length;
+    list.replaceChildren();
+    groups.clear();
+    if (localUnreadable) list.insertAdjacentHTML("afterbegin", '<p class="callout warn">无法读取本机待同步记录，下方只显示服务器结果。请勿清除网站数据。</p>');
+    if (!items.length && !local.length) list.insertAdjacentHTML("beforeend", String(emptyState({
+      ico: "list", title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
+      text: remoteError ? "本机待同步记录仍可从上方入口查看" : filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
+    })));
+    pager = document.createElement("div");
+    list.appendChild(pager);
+    addRows(local, true);
+    addRows(items);
+    drawPager();
+  }
+  listen("data-changed", () => load(true));
   listen("outbox-changed", draw);
   listen("vehicle-changed", () => recordsPage({ query: routeQuery }));
   await load(true);
@@ -317,15 +273,28 @@ export function monthSummary(arr, mk, { partial = false } = {}) {
 
 /* ---------- 详情 ---------- */
 
+export async function recordPermalink(ctx) {
+  const owner = state.user, vid = state.vid;
+  await recordsPage(ctx);
+  if (currentRoute() === ctx && state.user === owner && state.vid === vid) {
+    return openDetail("record", +ctx.params.id);
+  }
+}
+
 export async function openDetail(type, id, { focusSegment = null } = {}) {
+  const route = currentRoute(), owner = state.user, vid = state.vid;
   let d;
   try {
-    d = await api(type === "expense" ? `/api/expenses/${id}` : `/api/records/${id}`);
+    d = await api(type === "expense" ? `/api/expenses/${id}` : `/api/records/${id}`, {
+      headers: owner?.id ? { "X-Voltane-Account": String(owner.id) } : {},
+    });
   } catch (e) {
     return toastError(e);
   }
+  if (currentRoute() !== route || state.user !== owner || state.vid !== vid) return;
   d.type = type;
-  const v = state.vehicles.find((x) => x.id === d.vehicle_id) || currentVehicle();
+  const v = state.vehicles.find((x) => x.id === d.vehicle_id);
+  if (!v) return;
   sheet({
     title: type === "expense" ? "费用详情" : d.kind === "fuel" ? "加油详情" : d.kind === "charge" ? "充电详情" : "快照详情",
     render(body, ctx) {

@@ -44,9 +44,12 @@ docker compose up -d
 ```bash
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 DATABASE_URL=sqlite:///./data/dev.db .venv/bin/python scripts/seed_demo.py   # 可选：生成演示数据
-DATABASE_URL=sqlite:///./data/dev.db .venv/bin/uvicorn app.main:app --env-file .env --reload --port 8136
-.venv/bin/pytest -q && node scripts/smoke-modules.mjs
+DATABASE_URL=sqlite:///./data/dev.db .venv/bin/uvicorn app.main:app --env-file .env --reload --reload-dir app \
+  --reload-include '*.js' --reload-include '*.css' --reload-include '*.html' --port 8136
+.venv/bin/pytest -q && node scripts/smoke-modules.mjs && node --test scripts/test-*.mjs
 ```
+
+静态资源的内容指纹在进程启动时生成；不使用自动重载时，修改资源后需重启服务。可在浏览器 Performance 的 User Timing 中查看 `voltane:home-cached-visible`（有授权缓存时）、`voltane:home-current-visible`、`voltane:add-to-form-interactive` 和 `voltane:records-interactive`，分别衡量账本可见、数据更新、记账可输入和列表可操作；这些计时不会上传。
 
 ## 备份
 
@@ -61,4 +64,4 @@ MIT
 
 单车JSON v2可迁移记录、费用、历史汇总、提醒以及两端记录均在文件内的区间标记。区间会映射到新记录ID；如果目标记录或车辆参数改变了区间是否生效，整批拒绝，不会悄悄改变统计。记录人按目标车辆成员的用户名匹配，找不到时只保留历史署名，不新增账号或权限。仍支持v1；老文件没有的署名、标记无法补回。单车导入不替换车辆参数、成员、常用地点和整库审计，请用SQLite备份做整库恢复。
 
-首次在线登录并加载车辆后，HTTPS（或localhost）下的PWA会缓存应用外壳和本机填表所需的最少信息；不会缓存历史账本或令牌。断网冷启动可为上次账号记草稿、查看待同步记录；退出登录会移除离线入口。重新联网后按当前账号与车辆权限提交，无法提交的记录保留在本机。在「记录」或「我的 → 本机待同步记录」可编辑重试、移除或导出副本。导出的本机队列不是单车迁移文件。共享设备请及时退出；清除网站数据会清除本机草稿与队列。
+首次在线登录并加载车辆后，HTTPS（或localhost）下的PWA会缓存应用外壳和本机填表所需的最少信息；Service Worker 不缓存 API 响应或令牌。在线概览会在本机保留最近摘要（含最近条目），仅在服务端确认账号和车辆权限后复用；退出登录或确认撤权会清理对应摘要。断网冷启动不展示历史账本，可为上次账号记草稿、查看待同步记录；退出登录会移除离线入口。重新联网后按当前账号与车辆权限提交，无法提交的记录保留在本机。在「记录」或「我的 → 本机待同步记录」可编辑重试、移除或导出副本。导出的本机队列不是单车迁移文件。共享设备请及时退出；清除网站数据会清除本机草稿与队列。

@@ -3,8 +3,8 @@ import { barChart, donut, lineChart } from "./charts.js";
 import { CATEGORY_ICON, icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { listen, resetView, setNav, setTitle, view } from "./shell.js";
-import { CHARGE_LABEL, EXPENSE_LABEL, SEGMENT_TAGS, currentVehicle, gradeLabel, pref, savePref, state } from "./state.js";
-import { bindRows, itemRow, openDetail } from "./records.js";
+import { CHARGE_LABEL, EXPENSE_LABEL, SEGMENT_TAGS, currentVehicle, forgetVehicle, gradeLabel, pref, savePref, state } from "./state.js";
+import { bindRows, itemRow, showDetail as openDetail } from "./list-rows.js";
 import { HELP_CPK, MIN_CENTS, MIN_KM, bindSegmented, changeTag, emptyState, helpTip, qTag, skeleton } from "./ui.js";
 import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, todayISO } from "./util.js";
 
@@ -15,19 +15,32 @@ let statsReqId = 0;
 
 async function loadStats(body, url, renderFn) {
   const reqId = ++statsReqId;
-  const key = `${state.user?.id || 0}:${url}`;
-  const cached = statsCache.get(key);
-  const cachedJson = cached ? JSON.stringify(cached) : "";
+  const owner = state.user;
+  const vid = Number(new URLSearchParams(url.split("?")[1]).get("vehicle_id"));
+  const grant = state.vehicles.find(v => v.id === vid)?.cache_scope;
+  // Aggregates spanning multiple memberships are not shown before revalidation.
+  const key = owner?.id && grant ? grant + ":" + url : null;
+  const cached = key ? statsCache.get(key) : null;
+  const current = () => reqId === statsReqId && body.isConnected !== false && owner === state.user;
   if (cached) renderFn(cached);
   try {
-    const d = await api(url);
-    statsCache.set(key, d);
-    if (reqId === statsReqId && body.isConnected !== false) {
-      if (cached && JSON.stringify(d) === cachedJson) return;
+    const d = await api(url, {headers: owner?.id ? {"X-Voltane-Account": String(owner.id)} : {}});
+    if (current()) {
+      if (cached && JSON.stringify(d) === JSON.stringify(cached)) return;
+      if (key) {
+        statsCache.set(key, d);
+        if (statsCache.size > 16) statsCache.delete(statsCache.keys().next().value);
+      }
       renderFn(d);
     }
   } catch (e) {
-    if (reqId === statsReqId && body.isConnected !== false && !cached) {
+    if (!current()) return;
+    if (e.status === 403 || e.status === 404) {
+      statsCache.clear();
+      body.replaceChildren();
+      if (vid) forgetVehicle(vid);
+    }
+    if (current() && (!cached || e.status === 403 || e.status === 404)) {
       body.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
     }
   }
@@ -76,15 +89,15 @@ export async function statsPage({ params }) {
 async function energyTab(body, v) {
   const rk = pref("energy_range", "12m");
   const from = RANGE_FROM[rk]();
-  await loadStats(body, `/api/stats/energy?vehicle_id=${v.id}${from ? "&date_from=" + from : ""}`, (d) => {
+  await loadStats(body, `/api/stats/energy?compact=true&vehicle_id=${v.id}${from ? "&date_from=" + from : ""}`, (d) => {
     renderEnergyTab(body, v, rk, d);
   });
 }
 
 function renderEnergyTab(body, v, rk, d) {
   const trend = (segs) => segs.filter((s) => s.status === "ok" && s.kind === "drive" && !s.excluded && s.per100 != null);
-  const fuelT = trend(d.segments.fuel || []);
-  const elecT = trend(d.segments.elec || []);
+  const fuelT = d.trends?.fuel ?? trend(d.segments.fuel || []);
+  const elecT = d.trends?.elec ?? trend(d.segments.elec || []);
   const comb = (d.segments.combined || []).filter((s) => s.status === "ok");
   const tot = d.totals || {};
   const subbar = $("#stats-subbar");
@@ -108,7 +121,7 @@ function renderEnergyTab(body, v, rk, d) {
       <div id="c-elec" class="${elecT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
     <div class="card chart-card"><div class="card-head"><span class="card-title">每公里补能支出</span><span class="card-sub">当月油电实付 ÷ 里程，非行驶能耗</span></div><div id="c-cpk" class="${d.months.filter((m) => m.mileage > 0 && m.energy_cost_per_km != null).length < 2 ? "" : "chart-box"}"></div></div>
     ${d.charging ? chargingBlock(d.charging) : ""}
-    ${comb.length ? html`<div class="section-title"><span>油电综合段</span><span>${comb.length} 段</span></div>
+    ${comb.length ? html`<div class="section-title"><span>油电综合段</span><span>${d.combined_count ?? comb.length} 段</span></div>
       <div class="card flush list">${comb.slice().reverse().slice(0, 12).map((s) => html`<button class="list-item seg-row" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
         <span class="grow"><span class="rec-title">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} <span class="muted tiny">${km(s.distance)} km · ${s.anchor === "full" ? "满到满" : "油表估算"}</span></span>
           <span class="rec-sub">${s.cost_per_km != null ? `¥${fixed(s.cost_per_km)}/km · ` : ""}${s.equiv_per100 != null ? `等效 ${num(s.equiv_per100)} L/100km · ` : ""}${s.elec_share != null ? `电能 ${num(s.elec_share * 100, 0)}%` : ""}</span></span>
@@ -203,7 +216,7 @@ function chargingBlock(c) {
       <div class="donut-row" style="flex:1"><div id="c-ctype"></div><div class="legend">${c.types.map((t, i) => html`<div class="lg-row"><i class="lg-dot ${["elec", "brand", "fuel", "expense", "snapshot"][i % 5]}"></i><span class="grow">${CHARGE_LABEL[t.type]}</span><span class="num">${num(t.kwh, 0)}</span><span class="muted tiny">${t.avg_price != null ? "¥" + fixed(t.avg_price, 2) + "/度" : ""}</span></div>`)}</div></div></div>
     <div class="card"><div class="card-head"><span class="card-title">开始充电时的电量</span><span class="card-sub">次数分布 (%)</span></div><div id="c-soc" style="width:100%;min-height:156px"></div></div>
   </div>
-  <div class="card k-card"><div class="row between wrap"><span class="card-title">${raw(icon("battery", 18))}桩侧充电量与电池容量</span>${c.k_source === "default" ? html`<span class="badge">按电池容量估算</span>` : c.k_source === "none" ? html`<span class="badge warn">未校准</span>` : html`<span class="badge ok">已按 ${c.samples.length} 次充电校准</span>`}</div>
+  <div class="card k-card"><div class="row between wrap"><span class="card-title">${raw(icon("battery", 18))}桩侧充电量与电池容量</span>${c.k_source === "default" ? html`<span class="badge">按电池容量估算</span>` : c.k_source === "none" ? html`<span class="badge warn">未校准</span>` : html`<span class="badge ok">已按 ${c.sample_count ?? c.samples?.length ?? 0} 次充电校准</span>`}</div>
     <div class="calib-grid">
       ${calibMetric("每升 1% 电量 · 桩侧", c.k, "kWh/%", 3)}
       ${c.k_ac != null ? calibMetric("慢充 · 桩侧", c.k_ac, "kWh/%", 3) : ""}
@@ -215,7 +228,7 @@ function chargingBlock(c) {
 }
 
 function segList(v, d) {
-  const all = [...(d.segments.fuel || []), ...(d.segments.elec || [])].sort((a, b) => (a.end_ts < b.end_ts ? 1 : -1)).slice(0, 40);
+  const all = d.recent_segments ?? [...(d.segments.fuel || []), ...(d.segments.elec || [])].sort((a, b) => (a.end_ts < b.end_ts ? 1 : -1)).slice(0, 40);
   const guide = [v.has_fuel && "两次「加满」之间", v.has_elec && "两条带电量的记录之间"].filter(Boolean);
   if (!all.length) return emptyState({ ico: "chart", title: "还没有能耗段", text: `${guide.join("、或")}就是一段` });
   return all.map((s) => {

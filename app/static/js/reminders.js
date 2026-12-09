@@ -5,41 +5,9 @@ import { EXPENSE_LABEL, canEdit, currentVehicle, emit, state } from "./state.js"
 import { bindSegmented, confirmDialog, emptyState, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
 import { $, api, esc, fmtDate, html, km, money, num, raw, toNum, todayISO, yuanToCents } from "./util.js";
 
-const TPL_ICON = {
-  insurance: "shield", inspection: "clipboard", maintenance: "wrench", tires: "tire", brake_fluid: "drop",
-  cabin_filter: "wash", battery_12v: "battery", loan: "wallet", license: "key", custom: "bell",
-};
-const STATUS = { overdue: ["已过期", "danger"], soon: ["临近", "warn"], ok: ["正常", "ok"], inactive: ["已停用", ""] };
+import { TPL_ICON, STATUS, dueText, reminderRow } from "./list-rows.js";
 
-function dueText(r) {
-  const parts = [];
-  if (r.days_left != null) parts.push(r.days_left < 0 ? `已过 ${-r.days_left} 天` : r.days_left === 0 ? "今天到期" : `还剩 ${r.days_left} 天`);
-  if (r.km_left != null) parts.push(r.km_left < 0 ? `超出 ${km(-r.km_left)} km` : `还剩 ${km(r.km_left)} km`);
-  if (r.km_left != null && r.km_left > 0 && r.eta_date && r.days_left == null) parts.push(`约 ${fmtDate(r.eta_date)}`);
-  return parts.join(" · ") || "未设置到期";
-}
-
-function effectiveProgress(r) {
-  const rawProg = Math.max(r.date_progress ?? -1, r.km_progress ?? -1);
-  if (rawProg >= 0) return rawProg;
-  if (r.days_left != null && r.status !== "inactive") {
-    const total = (r.interval_months || 12) * 30.4375;
-    return Math.max(0.04, Math.min(1, 1 - r.days_left / total));
-  }
-  return null;
-}
-
-export function reminderRow(r, { compact = false, card = false } = {}) {
-  const [label, tone] = STATUS[r.status];
-  const prog = effectiveProgress(r);
-  const cls = card ? "card rem-card" : "list-item rem-row";
-  return html`<button class="${cls}" data-rem="${r.id}">
-    <span class="ico ${tone === "danger" ? "danger" : tone === "warn" ? "warn" : "brand"}">${raw(icon(TPL_ICON[r.template_key] || "bell", 20))}</span>
-    <span class="grow"><span class="rec-title">${r.title}${r.personal ? html` <span class="badge">个人</span>` : ""}${!compact && r.vehicle_name && state.vehicles.length > 1 ? html` <span class="badge">${r.vehicle_name}</span>` : ""}${r.muted ? html` <span class="badge">已静音</span>` : ""}</span>
-      <span class="rec-sub">${dueText(r)}${r.due_date && r.days_left != null && !compact ? html` · <span style="white-space:nowrap">${r.due_date}</span>` : ""}</span>
-      ${!compact && prog != null ? html`<span class="progress ${r.status}" style="margin-top:8px"><i style="width:${Math.min(prog, 1) * 100}%"></i></span>` : ""}</span>
-    ${tone ? html`<span class="badge ${tone}">${label}</span>` : html`<span class="badge">${label}</span>`}</button>`;
-}
+export { reminderRow };
 
 let scope = "vehicle";
 
@@ -56,11 +24,7 @@ export async function remindersPage() {
   const load = async () => {
     try {
       const q = scope === "vehicle" && v ? `?vehicle_id=${v.id}` : "";
-      let list = await api("/api/reminders" + q);
-      if (scope === "vehicle" && v) {
-        const personal = (await api("/api/reminders")).filter((r) => r.personal);
-        list = list.concat(personal.filter((p) => !list.some((x) => x.id === p.id)));
-      }
+      const list = await api("/api/reminders" + q);
       draw(list);
     } catch (e) {
       $("#rem-list").innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));

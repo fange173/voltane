@@ -30,13 +30,15 @@ export function loginPage(onDone, { code = null } = {}) {
         $(".form-error", form).textContent = "服务端开启了 COOKIE_SECURE，只能通过 https 地址登录；局域网用 http 访问请把它改回 false";
         return;
       }
+      let boot;
       try {
-        await api("/api/auth/me");
-      } catch {
+        boot = await api("/api/bootstrap", { headers: { "X-Voltane-Account": String(user.id) } });
+      } catch (error) {
+        if (error.status !== 401) throw error;
         $(".form-error", form).textContent = "登录成功，但浏览器没有保存登录状态，请检查是否通过 https 访问，或浏览器是否禁用了 Cookie";
         return;
       }
-      onDone(user);
+      await onDone(boot.user, { vehicles: boot.vehicles });
     } catch (ex) {
       $(".form-error", form).textContent = ex.message;
     } finally {

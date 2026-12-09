@@ -3,7 +3,7 @@ import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { onLeave, refreshChrome, resetView, setNav, setTitle, view } from "./shell.js";
 import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, currentVehicle, emit, forgetOffline, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
-import { itemRow } from "./records.js";
+import { itemRow } from "./list-rows.js";
 import { avatar, bindSegmented, confirmDialog, emptyState, promptDialog, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
 import { $, $$, api, esc, fmtDate, html, money, num, raw, toNum } from "./util.js";
 

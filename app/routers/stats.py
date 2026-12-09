@@ -7,22 +7,25 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 import hashlib
 import json
+from heapq import nlargest
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.access import my_vehicle_ids, require_vehicle
+from app.access import my_vehicle_ids, read_snapshot, require_vehicle
 from app.auth import get_current_user
 from app.constants import EXPENSE_CATEGORIES
-from app.database import Expense, Record, User, Vehicle, get_db, localnow
+from app.database import Expense, Record, ReportRevision, User, Vehicle, get_db, localnow
 from app.engine.aggregate import (
     avg_daily_km,
     cash_and_qty,
     data_span,
     delivery_index,
+    energy_spend_per_km,
     energy_totals,
     latest_energy,
     latest_pair,
@@ -43,7 +46,13 @@ from app.routers.expenses import collect_reminders
 from app.routers.records import _attach_users, _badges
 from app.services import expense_dict, iso, load_expenses, load_ledger, record_dict, vehicle_dict
 
-router = APIRouter(prefix="/api/stats", tags=["stats"])
+# Derive a stable namespace per backend build, including calculation and serialization changes.
+_REPORT_BUILD = hashlib.sha256(b"".join(
+    hashlib.sha256(p.read_bytes()).digest() for p in sorted(Path(__file__).resolve().parents[1].rglob("*.py"))
+)).hexdigest()[:20]
+
+
+router = APIRouter(prefix="/api/stats", tags=["stats"], dependencies=[Depends(read_snapshot)])
 
 MAINT = ("maintenance", "repair", "tires")
 MIN_COMPARISON_KM = 100
@@ -126,19 +135,36 @@ def _history(led, v: Vehicle, exps) -> Optional[dict]:
     return out
 
 
-def _etag_json(request: Request, payload: dict) -> Response:
-    raw = json.dumps(jsonable_encoder(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    etag = 'W/"' + hashlib.sha1(raw.encode()).hexdigest()[:16] + '"'
-    headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Cookie"}
-    if request.headers.get("if-none-match") == etag:
+def _not_modified(request: Request, db: Session, user: User, vids: list[int]) -> Optional[Response]:
+    """Call AFTER access checks, BEFORE loading ledger/expenses or serializing a report."""
+    rev = ReportRevision
+    rows = db.execute(select(rev.scope, rev.subject, func.hex(rev.token)).where(or_(
+        (rev.scope == "u") & (rev.subject == user.id), (rev.scope == "v") & rev.subject.in_(vids)
+    )).order_by(rev.scope, rev.subject)).all()
+    headers = {"Cache-Control": "private, no-cache", "Vary": "Cookie, Authorization, X-Voltane-Account"}
+    request.state.report_headers = headers
+    if len(rows) != len(vids) + 1:
+        return None  # Missing stamp: serve current data, never a false 304.
+    key = [_REPORT_BUILD, [tuple(row) for row in rows], _today().isoformat(), request.url.path, request.url.query]
+    digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+    headers["ETag"] = f'W/"{digest}"'
+    tags = {t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")}
+    if "*" in tags or f'"{digest}"' in tags:
         return Response(status_code=304, headers=headers)
-    return Response(raw, media_type="application/json", headers=headers)
+    return None
+
+
+def _etag_json(request: Request, payload: dict) -> Response:
+    raw = json.dumps(jsonable_encoder(payload), separators=(",", ":"), ensure_ascii=False)
+    return Response(raw, media_type="application/json", headers=request.state.report_headers)
 
 
 @router.get("/overview")
 def overview(vehicle_id: int, request: Request, range: str = "month", user: User = Depends(get_current_user),
              db: Session = Depends(get_db)):
     v, role = require_vehicle(db, user, vehicle_id)
+    if (cached := _not_modified(request, db, user, [v.id])) is not None:
+        return cached
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
     d0, d1, p0, p1 = resolve_range(range, None, None, data_span(led, exps))
@@ -173,7 +199,8 @@ def overview(vehicle_id: int, request: Request, range: str = "month", user: User
     items.sort(key=lambda x: (x["occurred_at"], x["id"]), reverse=True)
     items = items[:4]
     _attach_users(db, items)
-    reminders = [r for r in collect_reminders(db, user, v.id) if r["status"] != "inactive"][:3]
+    current_odo, daily_km = latest_odo_of(obs, v), avg_daily_km(obs, _today())
+    reminders = collect_reminders(db, user, v.id, active_only=True, known_ctx={v.id: (current_odo, daily_km)})[:3]
     payload = {
         "vehicle": vehicle_dict(v, role),
         "range": {"key": range, "from": d0.isoformat(), "to": d1.isoformat()},
@@ -187,8 +214,8 @@ def overview(vehicle_id: int, request: Request, range: str = "month", user: User
         "pending": pending_items(db, v, user, led)[:5],
         "reminders": reminders,
         "recent": items,
-        "latest_odo": latest_odo_of(obs, v),
-        "daily_km": avg_daily_km(obs, _today()),
+        "latest_odo": current_odo,
+        "daily_km": daily_km,
         "record_count": len(led.records),
         "k": led.calib.k,
     }
@@ -222,20 +249,55 @@ def _clamp_from(date_from: Optional[date], first: date) -> date:
     return max(date_from, start) if date_from else first
 
 
+def _energy_segments(led, d0, d1, compact):
+    parts = {name: [s for s in segs if d0 <= s.end_ts.date() <= d1] for name, segs in (
+        ("fuel", led.fuel_segments), ("elec", led.elec_segments), ("combined", led.combined_segments))}
+    if not compact:
+        return {"segments": {name: [segment_dict(s, led.params.kwh_per_l) for s in segs]
+                             for name, segs in parts.items()}}
+
+    def trend(s):
+        return {"start_ts": iso(s.start_ts), "end_ts": iso(s.end_ts), "distance": s.distance,
+                "quality": s.quality, "per100": round(s.per100, 2)}
+
+    def brief(s):
+        row = segment_dict(s, led.params.kwh_per_l)
+        for unused in ("record_ids", "start_odo", "end_odo", "drive_base100", "err100", "cost_cents"):
+            row.pop(unused, None)
+        return row
+
+    trends = {name: [trend(s) for s in parts[name] if s.status == "ok" and s.kind == "drive"
+                     and not s.excluded and s.per100 is not None] for name in ("fuel", "elec")}
+    # Reverse the input first to retain the existing list's tie order for the same displayed minute.
+    recent = nlargest(40, reversed(parts["fuel"] + parts["elec"]), key=lambda s: iso(s.end_ts))
+    combined = [s for s in parts["combined"] if s.status == "ok"]
+    return {"trends": trends, "recent_segments": [brief(s) for s in recent],
+            "combined_count": len(combined), "segments": {"combined": [brief(s) for s in combined[-12:]]}}
+
+
 @router.get("/energy")
 def energy(vehicle_id: int, request: Request, date_from: Optional[date] = None, date_to: Optional[date] = None,
-           user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+           compact: bool = False, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
+    if (cached := _not_modified(request, db, user, [v.id])) is not None:
+        return cached
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
     span = data_span(led, exps)
     if not span:
-        return _etag_json(request, {"months": [], "segments": {}, "totals": {"fuel": None, "elec": None}, "charging": None, "calibration": None})
+        return _etag_json(request, {"months": [], "segments": {}, "totals": {"fuel": None, "elec": None},
+                                    "charging": None, "calibration": None, **({"trends": {"fuel": [], "elec": []},
+                                    "recent_segments": [], "combined_count": 0} if compact else {})})
     d0 = _clamp_from(date_from, span[0])
     d1 = date_to or _today()
-    obs, _ = period_observations(led, exps, v.initial_odometer_km)
+    obs, initial = period_observations(led, exps, v.initial_odometer_km)
     months = []
     for m0, m1 in _months(d0, d1):
+        if compact:
+            km = mileage(obs, m0, m1, initial)
+            months.append({"month": m0.strftime("%Y-%m"), "mileage": km,
+                           "energy_cost_per_km": energy_spend_per_km(cash_and_qty(led, exps, m0, m1), km)})
+            continue
         rep = period_report(led, exps, m0, m1, v.initial_odometer_km)
         months.append({
             "month": m0.strftime("%Y-%m"),
@@ -245,12 +307,7 @@ def energy(vehicle_id: int, request: Request, date_from: Optional[date] = None, 
             "combined": rep["combined"],
             "energy_cost_per_km": rep["energy_cost_per_km"],
         })
-    in_range = lambda s: d0 <= s.end_ts.date() <= d1
-    segs = {
-        "fuel": [segment_dict(s) for s in led.fuel_segments if in_range(s)],
-        "elec": [segment_dict(s) for s in led.elec_segments if in_range(s)],
-        "combined": [segment_dict(s, led.params.kwh_per_l) for s in led.combined_segments if in_range(s)],
-    }
+    series = _energy_segments(led, d0, d1, compact)
     totals = {
         "fuel": energy_totals(led.fuel_segments, d0, d1, obs) if led.params.has_fuel else None,
         "elec": energy_totals(led.elec_segments, d0, d1, obs) if led.params.has_elec else None,
@@ -282,10 +339,13 @@ def energy(vehicle_id: int, request: Request, date_from: Optional[date] = None, 
             "types": types,
             "soc_start": soc_start,
             "k": c.k, "k_source": c.source, "k_ac": c.k_ac, "k_dc": c.k_dc, "capacity_est": c.capacity_est,
-            "samples": [{"ts": iso(ts), "k": round(k, 4), "capacity_est": round(k * 90, 1), "type": ct}
-                        for _, k, ct, ts in sorted(c.samples, key=lambda s: s[3])],
         }
-    return _etag_json(request, {"from": d0.isoformat(), "to": d1.isoformat(), "months": months, "segments": segs,
+        if compact:
+            charging["sample_count"] = len(c.samples)
+        else:
+            charging["samples"] = [{"ts": iso(ts), "k": round(k, 4), "capacity_est": round(k * 90, 1), "type": ct}
+                                   for _, k, ct, ts in sorted(c.samples, key=lambda s: s[3])]
+    return _etag_json(request, {"from": d0.isoformat(), "to": d1.isoformat(), "months": months, **series,
             "totals": totals, "charging": charging, "energy_type": v.energy_type})
 
 
@@ -300,6 +360,8 @@ def _cost_vehicles(db: Session, user: User, vehicle_id: Optional[int]) -> list[V
 def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional[date] = None, date_to: Optional[date] = None,
          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     vehicles = _cost_vehicles(db, user, vehicle_id)
+    if (cached := _not_modified(request, db, user, [v.id for v in vehicles])) is not None:
+        return cached
     ctx = []
     spans = []
     for v in vehicles:
@@ -409,6 +471,8 @@ def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional
 @router.get("/mileage")
 def mileage_stats(vehicle_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
+    if (cached := _not_modified(request, db, user, [v.id])) is not None:
+        return cached
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
     obs, initial_odo = period_observations(led, exps, v.initial_odometer_km)
@@ -495,6 +559,8 @@ def calendar(vehicle_id: int, request: Request, month: Optional[str] = None, use
              db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
     y, m = _parse_month(month)
+    if (cached := _not_modified(request, db, user, [v.id])) is not None:
+        return cached
     d0, d1 = month_bounds(y, m)
     lo = datetime.combine(d0, datetime.min.time())
     hi = datetime.combine(d1 + timedelta(days=1), datetime.min.time())

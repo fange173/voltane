@@ -1,24 +1,28 @@
 /* main.js — 启动：登录态检查、路由注册、外壳装配、离线发件箱与 Service Worker */
 import { homePage } from "./home.js";
 import { startOutbox } from "./outbox.js";
-import { fallback, navigate, onBeforeRender, render, route, startRouter } from "./router.js";
+import { currentRoute, fallback, navigate, onBeforeRender, render, route, startRouter } from "./router.js";
 import { buildShell, refreshChrome, setNav } from "./shell.js";
-import { applyTheme, forgetOffline, lastOffline, loadVehicles, setVehicle, state } from "./state.js";
+import { applyTheme, canEdit, currentVehicle, forgetOffline, lastOffline, loadVehicles, setVehicle, state } from "./state.js";
 import { toast } from "./ui.js";
 import { api, restrictToLocal, setUnauthorizedHandler, store } from "./util.js";
 
 const lazy = (loader, pick) => async (ctx) => {
-  const mod = await loader();
-  return mod[pick](ctx);
+  let mod;
+  try { mod = await loader(); }
+  catch {
+    if (currentRoute() === ctx) {
+      const el = document.querySelector("#view");
+      if (el) el.textContent = "页面模块暂时无法加载。请检查网络，或刷新以使用新版本。";
+    }
+    return;
+  }
+  if (currentRoute() === ctx) return mod[pick](ctx);
 };
 
 route("/", homePage, { nav: "home" });
 route("/records", lazy(() => import("./records.js"), "recordsPage"), { nav: "records" });
-route("/records/:id", async ({ params }) => {
-  const { recordsPage, openDetail } = await import("./records.js");
-  await recordsPage();
-  openDetail("record", +params.id);
-}, { nav: "records" });
+route("/records/:id", lazy(() => import("./records.js"), "recordPermalink"), { nav: "records" });
 route("/stats", lazy(() => import("./stats.js"), "statsPage"), { nav: "stats" });
 route("/stats/year/:year", lazy(() => import("./stats.js"), "yearPage"), { nav: "stats" });
 route("/stats/:tab", lazy(() => import("./stats.js"), "statsPage"), { nav: "stats" });
@@ -32,10 +36,19 @@ route("/join/:code", lazy(() => import("./me.js"), "joinPage"), { nav: "me" });
 route("/me/places", lazy(() => import("./me.js"), "placesPage"), { nav: "me" });
 route("/me/data", lazy(() => import("./me.js"), "dataPage"), { nav: "me" });
 route("/admin", lazy(() => import("./me.js"), "adminPage"), { nav: "me" });
-route("/new/:kind", async ({ params }) => {
+route("/new/:kind", async ({ params, started }) => {
+  const owner = state.user, vehicle = currentVehicle();
   navigate("/", { replace: true });
-  const { openRecordForm } = await import("./record-form.js");
-  setTimeout(() => openRecordForm({ kind: params.kind === "charge" ? "charge" : params.kind }), 300);
+  if (!vehicle || !canEdit(vehicle) || owner?.must_change_password) return;
+  const home = currentRoute();
+  try {
+    const { openRecordForm } = await import("./record-form.js");
+    if (currentRoute() === home && state.user === owner && currentVehicle() === vehicle) {
+      openRecordForm({ kind: params.kind, vehicle, started });
+    }
+  } catch {
+    if (currentRoute() === home) toast("记账表单暂时无法加载，请刷新重试", { error: true });
+  }
 });
 fallback(() => navigate("/", { replace: true }));
 onBeforeRender((r) => {
@@ -52,7 +65,6 @@ async function enter(user, { joined = false, vehicles = null } = {}) {
   startOutbox();
   const m = location.pathname.match(/^\/join\/([A-Za-z0-9]+)$/);
   if (m && joined) {
-    await loadVehicles();
     const last = state.vehicles[state.vehicles.length - 1];
     if (last) setVehicle(last.id);
     refreshChrome();
@@ -69,13 +81,13 @@ async function enter(user, { joined = false, vehicles = null } = {}) {
 async function bootstrap() {
   applyTheme(store.get("theme-cache", "auto"));
   setUnauthorizedHandler(() => {
-    forgetOffline();
+    if (!state.user || lastOffline()?.user?.id === state.user.id) forgetOffline();
     if (state.user) location.reload();
   });
   try {
-    const user = await api("/api/auth/me");
+    const { user, vehicles } = await api("/api/bootstrap");
     store.set("theme-cache", user.settings?.theme || "auto");
-    await enter(user);
+    await enter(user, { vehicles });
   } catch (error) {
     const ctx = lastOffline();
     if ([0, 502, 503, 504].includes(error.status) && ctx && (!state.user || state.user.id === ctx.user.id)) {
@@ -83,6 +95,12 @@ async function bootstrap() {
       restrictToLocal();
       const { offlinePage } = await import("./local-entries.js");
       offlinePage(ctx);
+      return;
+    }
+    if (error.status !== 401) {
+      const app = document.querySelector("#app");
+      app.innerHTML = '<main class="welcome"><h1>暂时无法加载账本</h1><p>请检查网络或稍后重试。</p><button class="btn btn-primary" data-retry>重新加载</button></main>';
+      app.querySelector("[data-retry]").onclick = () => location.reload();
       return;
     }
     const m = location.pathname.match(/^\/join\/([A-Za-z0-9]+)$/);
@@ -93,15 +111,21 @@ async function bootstrap() {
 
 window.addEventListener("storage", (e) => {
   if (!state.user || (e.key !== null && e.key !== "vt:offline-context-v1")) return;
-  const owner = lastOffline()?.user;
-  if (owner?.id !== state.user.id || owner?.username !== state.user.username) location.reload();
+  const ctx = lastOffline();
+  if (ctx?.user.id !== state.user.id || ctx?.user.username !== state.user.username ||
+      (state.offlineOnly && state.vehicles.some(v => !ctx.vehicles.some(allowed => allowed.id === v.id)))) {
+    location.reload();
+  }
 });
 
-bootstrap();
+const bootDone = bootstrap();
 
 // PWA：只在安全上下文（https / localhost）注册；http://局域网 IP 下不生效属预期
 if ("serviceWorker" in navigator && window.isSecureContext) {
-  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+  const loaded = document.readyState === "complete" ? Promise.resolve()
+    : new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+  // Install the complete offline graph only after the initial view is ready.
+  Promise.all([bootDone, loaded]).then(() => navigator.serviceWorker.register("/sw.js")).catch(() => {});
 }
 
 export { render };

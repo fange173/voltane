@@ -16,9 +16,9 @@ export function setUnauthorizedHandler(fn) {
 }
 
 /** JSON 请求；401 走全局回登录页（登录/注册接口除外）。网络错误抛 ApiError(0)。 */
-export async function api(path, { method = "GET", body, headers = {}, raw = false, form } = {}) {
+export async function api(path, { method = "GET", body, headers = {}, raw = false, form, signal } = {}) {
   if (localOnly) throw new ApiError(0, "离线记账模式，请联网核对账号后同步");
-  const opts = { method, headers: { ...headers }, credentials: "same-origin" };
+  const opts = { method, headers: { ...headers }, credentials: "same-origin", signal };
   if (form) {
     opts.body = form;
   } else if (body !== undefined) {
@@ -49,6 +49,7 @@ export async function api(path, { method = "GET", body, headers = {}, raw = fals
     }
     let detail = data?.detail ?? data ?? res.statusText;
     if (Array.isArray(detail)) detail = detail.map((d) => d.msg?.replace(/^Value error, /, "")).join("；");
+    if (res.status === 409 && detail?.code === "account_changed") onUnauthorized?.();
     throw new ApiError(res.status, detail);
   }
   return data;
@@ -271,3 +272,14 @@ export const store = {
 };
 export const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 export const initial = (name) => (name || "?").trim().slice(0, 1).toUpperCase();
+
+/** Local User Timing only. Two frames let the updated content paint, not just enter the DOM. */
+export function visibleTiming(name, started = 0, current = () => true) {
+  if (!globalThis.requestAnimationFrame || !globalThis.performance?.measure) return;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!current()) return;
+    const key = "voltane:" + name;
+    performance.clearMeasures(key);
+    performance.measure(key, { start: started, end: performance.now() });
+  }));
+}

@@ -83,13 +83,46 @@ export function lastOffline() {
   const ctx = store.get(LOCAL_IDENTITY);
   return Number.isSafeInteger(ctx?.user?.id) && ctx.user.id > 0 && typeof ctx.user.username === "string" && Array.isArray(ctx.vehicles) ? ctx : null;
 }
-export const forgetOffline = () => store.del(LOCAL_IDENTITY);
+// Use the latest local grant, not the vehicle array captured before another tab revoked access.
+export function offlineCanEdit(vid) {
+  const ctx = lastOffline();
+  return !!ctx && ctx.user.id === state.user?.id && ctx.user.username === state.user?.username
+    && ctx.vehicles.some(v => v.id === vid);
+}
+
+// Only retain activity summaries belonging to memberships just confirmed by the server.
+function retainHomeCaches(vehicles) {
+  const scopes = new Set(vehicles.map(v => v.cache_scope).filter(Boolean));
+  try {
+    const prefix = "vt:home-cache-";
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k?.startsWith(prefix) && !scopes.has(k.slice(prefix.length).split(":")[0])) localStorage.removeItem(k);
+    }
+  } catch { /* Optional cache; never touch outbox entries or drafts. */ }
+}
+
+export function forgetOffline() {
+  store.del(LOCAL_IDENTITY);
+  retainHomeCaches([]);
+}
+
+export function forgetVehicle(id) {
+  const visible = state.vehicles.filter(v => v.id !== id);
+  if (visible.length === state.vehicles.length) return;
+  state.vehicles = visible;
+  if (state.vid === id) state.vid = (visible.find(v => !v.is_archived) || visible[0])?.id ?? null;
+  retainHomeCaches(visible);
+  rememberOffline(state.user, visible);
+  emit("vehicle-changed");
+}
 
 export async function loadVehicles(prefetched = null) {
   const uid = state.user?.id;
-  const vehicles = prefetched || (await api("/api/vehicles", { headers: uid ? { "X-Voltane-Account": String(uid) } : {} }));
+  const vehicles = prefetched || (await api("/api/vehicles?web=true", { headers: uid ? { "X-Voltane-Account": String(uid) } : {} }));
   if (uid !== state.user?.id) throw new Error("账号已切换，请重新打开");
   state.vehicles = vehicles;
+  retainHomeCaches(state.user?.must_change_password ? [] : vehicles);
   rememberOffline(state.user, state.vehicles);
   const saved = store.get("vid") ?? state.user?.settings?.default_vehicle_id;
   const ok = (id) => state.vehicles.some((v) => v.id === id);

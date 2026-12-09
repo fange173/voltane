@@ -400,6 +400,14 @@ class AppSetting(Base):
     value: Mapped[str] = mapped_column(Text, default="")
 
 
+class ReportRevision(Base):
+    """事务内的报表版本：车辆共享数据和账号私有数据分别失效。"""
+    __tablename__ = "report_revision"
+    scope: Mapped[str] = mapped_column(String(1), primary_key=True)
+    subject: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[bytes]
+
+
 # ---------- 迁移 ----------
 # PRAGMA user_version 驱动；每个版本一个函数，必须幂等。
 
@@ -435,7 +443,43 @@ def _migrate_v4(conn) -> None:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN origin_author TEXT"))
 
 
-MIGRATIONS = [(1, _migrate_v1), (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4)]
+def _migrate_v5(conn) -> None:
+    # 与业务写入同事务；随机版本避免恢复备份后出现同一计数对应不同数据。
+    ReportRevision.__table__.create(conn, checkfirst=True)
+    def trigger(table, action, body):
+        event = action.split()[0]
+        conn.exec_driver_sql(f"CREATE TRIGGER IF NOT EXISTS revision_{table}_{event} "
+                             f"AFTER {action} ON {table} BEGIN {body} END")
+
+    def invalidate(scope, subjects):
+        return (f"UPDATE report_revision SET token=randomblob(16) WHERE scope='{scope}' "
+                f"AND subject IN ({subjects});")
+
+    for table, scope in (("vehicles", "v"), ("users", "u")):
+        conn.exec_driver_sql(f"INSERT OR IGNORE INTO report_revision SELECT '{scope}',id,randomblob(16) FROM {table}")
+        trigger(table, "INSERT", f"INSERT INTO report_revision VALUES ('{scope}',NEW.id,randomblob(16));")
+        trigger(table, "DELETE", f"DELETE FROM report_revision WHERE scope='{scope}' AND subject=OLD.id;")
+    trigger("vehicles", "UPDATE", invalidate("v", "NEW.id"))
+    # 改主题等偏好不影响报表；署名变化则连同此人写过的历史账目一起失效。
+    authors_vehicles = ("SELECT vehicle_id FROM records WHERE created_by=NEW.id OR updated_by=NEW.id "
+                        "UNION SELECT vehicle_id FROM expenses WHERE created_by=NEW.id OR updated_by=NEW.id")
+    trigger("users", "UPDATE OF username, display_name, avatar_color", invalidate("u", "NEW.id")
+            + invalidate("v", authors_vehicles))
+
+    targets = {
+        "vehicle_members": (("v", "vehicle_id"),), "records": (("v", "vehicle_id"),),
+        "expenses": (("v", "vehicle_id"),), "period_summaries": (("v", "vehicle_id"),),
+        "segment_marks": (("v", "vehicle_id"),),
+        "reminders": (("v", "vehicle_id"), ("u", "owner_user_id")),
+        "reminder_mutes": (("u", "user_id"),), "dismissed_hints": (("u", "user_id"),),
+    }
+    for table, scopes in targets.items():
+        for event, refs in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            trigger(table, event, " ".join(invalidate(scope, ", ".join(ref + "." + col for ref in refs))
+                                            for scope, col in scopes))
+
+
+MIGRATIONS = [(1, _migrate_v1), (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4), (5, _migrate_v5)]
 
 
 def run_migrations() -> list[int]:

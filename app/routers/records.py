@@ -11,18 +11,20 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
-from app.access import can_delete_entity, require_vehicle
+from app.access import can_delete_entity, read_snapshot, require_vehicle
 from app.auth import get_current_user
 from app.constants import CHARGE_TYPES, SEGMENT_TAGS, SNAPSHOT_TAGS, norm_charge_type
-from app.database import PeriodSummary, Place, Record, SegmentMark, User, Vehicle, VehicleMember, get_db, utcnow
-from app.engine.aggregate import avg_daily_km, odo_observations, segment_dict
+from app.database import Expense, PeriodSummary, Place, Record, SegmentMark, User, Vehicle, VehicleMember, get_db, utcnow
+from app.engine.aggregate import avg_daily_km, data_span, mileage, month_bounds, odo_observations, period_observations, segment_dict
 from app.engine.ledger import Ledger, equiv_per100
 from app.insights import explain, latest_odo_of
 from app.services import (
     active_records,
     active_summaries,
+    expense_dict,
+    historical_author,
     bump,
     iso,
     ledger_from_session,
@@ -384,16 +386,48 @@ def restore_record(rid: int, user: User = Depends(get_current_user), db: Session
     return {"ok": True}
 
 
-@router.get("/records")
+_ROW_FIELDS = {
+    Record: ("id", "vehicle_id", "kind", "status", "odometer_km", "odometer_estimated", "source",
+             "fuel_grade", "fuel_liters", "fuel_is_full", "charge_type", "charge_kwh", "soc_before_pct",
+             "fuel_level_before_pct", "snapshot_tag", "amount_cents", "extra_fee_cents", "place_name"),
+    Expense: ("id", "vehicle_id", "category", "title", "odometer_km", "vendor", "amount_cents"),
+}
+
+
+def _list_row(row, typ, users, badge, compact):
+    if not compact:
+        data = record_dict(row) if typ == "record" else expense_dict(row)
+        data["created_by"] = historical_author(row, users)
+    else:
+        data = {name: getattr(row, name) for name in _ROW_FIELDS[type(row)] if getattr(row, name) is not None}
+        data.update(occurred_at=iso(row.occurred_at), created_by=historical_author(row, users))
+    if typ == "record":
+        data["badges"] = badge.get(row.id, [])
+    return {"type": typ, **data}
+
+
+def _page_months(led, expenses, vehicle, items):
+    """Match the mileage report's observations and clipped month boundaries, without its point series."""
+    span = data_span(led, expenses)
+    if not span:
+        return {}
+    obs, initial = period_observations(led, expenses, vehicle.initial_odometer_km)
+    end = max(span[1], datetime.now().date())
+    result = {}
+    for key in {item["occurred_at"][:7] for item in items}:
+        start, last = month_bounds(*map(int, key.split("-")))
+        if start <= end and last >= span[0]:
+            result[key] = mileage(obs, max(start, span[0]), min(last, end), initial)
+    return result
+
+
+@router.get("/records", dependencies=[Depends(read_snapshot)])
 def list_records(vehicle_id: int, kind: Optional[str] = None, q: Optional[str] = None, mine: bool = False,
                  source: Optional[str] = None, anomaly: bool = False, before: Optional[str] = None,
-                 cursor: Optional[str] = None,
+                 cursor: Optional[str] = None, compact: bool = False,
                  date_from: Optional[date] = None, date_to: Optional[date] = None, limit: int = 50,
                  user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """时间线按时间倒序分页。kind 可选 fuel/charge/snapshot/expense/estimated/estimated_odometer。"""
-    from app.database import Expense
-    from app.services import expense_dict
-
     v, _ = require_vehicle(db, user, vehicle_id)
     limit = min(max(limit, 1), 200)
     led = load_ledger(db, v)
@@ -427,6 +461,9 @@ def list_records(vehicle_id: int, kind: Optional[str] = None, q: Optional[str] =
             query = query.where(or_(model.occurred_at < ts, (model.occurred_at == ts) & id_filter))
         elif before_ts:
             query = query.where(model.occurred_at < before_ts)
+        if compact:
+            fields = (*_ROW_FIELDS[model], "occurred_at", "created_by", "origin_author")
+            query = query.options(load_only(*(getattr(model, name) for name in fields)))
         return query.order_by(model.occurred_at.desc(), model.id.desc()).limit(limit + 1)
 
     if kind in (None, "", "fuel", "charge", "snapshot", "estimated", "estimated_odometer"):
@@ -456,8 +493,7 @@ def list_records(vehicle_id: int, kind: Optional[str] = None, q: Optional[str] =
         if date_to:
             rq = rq.where(Record.occurred_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
         for r in db.scalars(page_query(rq, Record, "record")):
-            d = {"type": "record", **record_dict(r), "badges": badge.get(r.id, [])}
-            items.append(((r.occurred_at, r.id, "record"), d))
+            items.append(((r.occurred_at, r.id, "record"), r))
     if kind in (None, "", "expense") and not anomaly and not source:
         eq = select(Expense).where(Expense.vehicle_id == v.id, Expense.deleted_at.is_(None))
         if mine:
@@ -470,15 +506,19 @@ def list_records(vehicle_id: int, kind: Optional[str] = None, q: Optional[str] =
         if date_to:
             eq = eq.where(Expense.occurred_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
         for e in db.scalars(page_query(eq, Expense, "expense")):
-            items.append(((e.occurred_at, e.id, "expense"), {"type": "expense", **expense_dict(e)}))
+            items.append(((e.occurred_at, e.id, "expense"), e))
     items.sort(key=lambda pair: pair[0], reverse=True)
     next_cursor = None
     if len(items) > limit:
         ts, rid, item_type = items[limit - 1][0]
         next_cursor = f"{ts.isoformat()}|{rid}|{item_type}"
-    page = [item for _, item in items[:limit]]
-    _attach_users(db, page)
-    return {"items": page, "next": next_cursor}
+    rows = items[:limit]
+    users = users_map(db, [r.created_by for _, r in rows])
+    page = [_list_row(r, key[2], users, badge, compact) for key, r in rows]
+    result = {"items": page, "next": next_cursor}
+    if compact:
+        result["month_km"] = _page_months(led, load_expenses(db, v.id), v, page) if page else {}
+    return result
 
 
 def _attach_users(db: Session, items: list) -> None:
@@ -517,6 +557,69 @@ def _badges(led) -> dict:
             out.setdefault(s.end_id, []).append({"energy": "combined", "per100": round(v, 2) if v is not None else None,
                                                  "quality": s.quality, "kind": s.kind, "anomaly": s.anomaly,
                                                  "tag": s.tag, "excluded": s.excluded, "per_day": None})
+    return out
+
+
+@router.get("/records/form-context", dependencies=[Depends(read_snapshot)])
+def form_context(vehicle_id: int, kind: Literal["fuel", "charge", "snapshot", "expense"], at: datetime,
+                 editing_id: Optional[int] = None, options: bool = True,
+                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Bounded time-local hints; /prefill retains the legacy mobile contract."""
+    if at.tzinfo is not None or (editing_id is not None and not 0 < editing_id < 2**63):
+        raise HTTPException(422, "时间必须为本地时间，记录编号必须有效")
+    v, _ = require_vehicle(db, user, vehicle_id)
+    led = load_ledger(db, v)
+    ix = led.form_readings
+    minute = at.replace(second=0, microsecond=0)
+    expense = kind == "expense"
+    skip = None if expense else editing_id
+    eq = select(Expense.occurred_at, Expense.id, Expense.odometer_km).where(
+        Expense.vehicle_id == v.id, Expense.deleted_at.is_(None), Expense.odometer_km.is_not(None))
+    original = ix.times.get(skip)
+    if expense and editing_id is not None:
+        original = db.scalar(eq.where(Expense.id == editing_id))
+        eq = eq.where(Expense.id != editing_id)
+    # New / moved entries follow every existing entry in the chosen minute. An unchanged
+    # edit keeps its original position, including seconds; records precede expenses on ties.
+    if original is not None and original.replace(second=0, microsecond=0) == minute:
+        key = (original, float("inf") if expense else editing_id)
+        before = Expense.occurred_at < original
+        if expense:
+            before = or_(before, (Expense.occurred_at == original) & (Expense.id < editing_id))
+    else:
+        end = minute.replace(second=59, microsecond=999999)
+        key = (end, float("inf"))
+        before = Expense.occurred_at <= end
+
+    def reading(forward):
+        r = ix.near(ix.odometer, key, skip, forward=forward)
+        stmt = (eq.where(~before).order_by(Expense.occurred_at, Expense.id) if forward else
+                eq.where(before).order_by(Expense.occurred_at.desc(), Expense.id.desc()))
+        e = db.execute(stmt.limit(1)).first()
+        candidates = [(row[0], is_expense, row[1], row[2]) for is_expense, row in ((False, r), (True, e))
+                      if row is not None]
+        if candidates:
+            ts, _, _, odo = (min if forward else max)(candidates)
+            return [iso(ts), odo]
+        if not forward and v.delivery_date and v.initial_odometer_km is not None and v.delivery_date < minute.date():
+            return [v.delivery_date.isoformat(), v.initial_odometer_km]
+        return None
+
+    soc = ix.near(ix.soc, key, skip)
+    last = ix.near(ix.kinds.get(kind, ()), key, skip)
+    same = None
+    if last:
+        r = db.scalar(select(Record).where(Record.vehicle_id == v.id, Record.id == last[1],
+                                           Record.deleted_at.is_(None), Record.status == "done"))
+        if r:
+            same = {k: getattr(r, k) for k in
+                    ("fuel_grade", "charge_type", "fuel_unit_price", "fuel_is_full", "place_id", "place_name")}
+            same["occurred_at"] = iso(r.occurred_at)
+    out = {"at": iso(minute), "prev": reading(False), "next": reading(True),
+           "soc": soc[2] if soc else None, "same": same}
+    if options:
+        out.update(k=led.calib.k, places=_sorted_places(db, v, user, kind) if kind in ("fuel", "charge") else [],
+                   recent_notes=_recent_notes(db, v.id) if not expense else [])
     return out
 
 

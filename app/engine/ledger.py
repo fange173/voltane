@@ -8,10 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from statistics import median
 from typing import Optional
 
 from app.engine.calibration import Calibration, calibration_history
+from app.engine.form_context import FormReadings
 from app.engine.statements import inventory_overlaps, summary_diffs
 from app.engine.types import Level, Mark, Rec, Segment, Summary, VehicleParams, worse
 
@@ -90,6 +92,10 @@ class Ledger:
     hints: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
     summary_diffs: dict = field(default_factory=dict)
+
+    @cached_property
+    def form_readings(self):
+        return FormReadings(self.records, self.points)
 
     def point_index(self) -> dict:
         return {p.id: i for i, p in enumerate(self.points)}

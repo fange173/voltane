@@ -3,14 +3,22 @@ access.py — 车辆级鉴权：所有带 vehicle_id 的接口都经过这里
 """
 from __future__ import annotations
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.database import User, Vehicle, VehicleMember
+from app.database import User, Vehicle, VehicleMember, get_db
 
 ROLE_RANK = {"viewer": 0, "editor": 1, "owner": 2}
 ROLE_LABEL = {"owner": "车主", "editor": "共同记录", "viewer": "只看"}
+
+
+def read_snapshot(db: Session = Depends(get_db)):
+    """SQLite legacy mode doesn't BEGIN on SELECT. Bind authorization and dependent reads
+    to one committed snapshot; use only on GET endpoints, not in write transactions."""
+    conn = db.connection()
+    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN")
 
 
 def membership(db: Session, vehicle_id: int, user_id: int):

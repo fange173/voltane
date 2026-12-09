@@ -4,22 +4,20 @@ expenses.py — 费用、提醒、常用地点
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.access import can_delete_entity, my_vehicle_ids, require_vehicle
+from app.access import can_delete_entity, my_vehicle_ids, read_snapshot, require_vehicle
 from app.auth import get_current_user
 from app.constants import CATEGORY_TO_TEMPLATES, norm_charge_type, EXPENSE_CATEGORIES, PLACE_KINDS, REMINDER_TEMPLATES, TEMPLATE_BY_KEY
 from app.database import AppSetting, Expense, Place, Record, Reminder, ReminderMute, User, Vehicle, VehicleMember, get_db, localnow, utcnow
-from app.engine.aggregate import avg_daily_km, odo_observations
 from app.engine.reminders import ReminderIn, evaluate, next_due
-from app.insights import latest_odo_of
-from app.services import expense_dict, iso, load_expenses, load_ledger, log_activity, users_map
+from app.services import expense_dict, iso, log_activity, users_map
 
 router = APIRouter(prefix="/api", tags=["expenses"])
 
@@ -235,10 +233,44 @@ def _reminder_access(db: Session, user: User, r: Reminder, min_role: str = "view
     require_vehicle(db, user, r.vehicle_id, min_role)
 
 
+def _vehicle_contexts(db: Session, vehicles: dict, daily_ids: set) -> dict:
+    """Only measured odometer observations affect reminders (never inferred/statement mileage).
+    Aggregate both tables by vehicle, without building any energy ledger."""
+    if not vehicles:
+        return {}
+    today = localnow().date()
+    lo = datetime.combine(today - timedelta(days=60), datetime.min.time())
+    hi = datetime.combine(today + timedelta(days=1), datetime.min.time())
+    readings = {vid: [] for vid in vehicles}
+    for model in (Record, Expense):
+        t, odo = model.occurred_at, model.odometer_km
+        columns = [model.vehicle_id, func.max(odo)]
+        if daily_ids:
+            recent = model.vehicle_id.in_(daily_ids) & (t >= lo) & (t < hi)
+            columns.extend((func.min(case((recent, t))), func.max(case((recent, t))),
+                            func.min(case((recent, odo))), func.max(case((recent, odo)))))
+        query = select(*columns).where(model.vehicle_id.in_(vehicles), model.deleted_at.is_(None), odo.is_not(None))
+        if model is Record:
+            query = query.where(Record.status == "done", Record.odometer_estimated.is_(False))
+        for row in db.execute(query.group_by(model.vehicle_id)):
+            readings[row[0]].append(row)
+    ctx = {}
+    for vid, v in vehicles.items():
+        rows = readings[vid]
+        latest = [x for x in [v.initial_odometer_km, *(r[1] for r in rows)] if x is not None]
+        daily = None
+        recent = [r for r in rows if vid in daily_ids and r[2] is not None]
+        if recent:
+            days = (max(r[3] for r in recent).date() - min(r[2] for r in recent).date()).days
+            distance = max(r[5] for r in recent) - min(r[4] for r in recent)
+            if days >= 7 and distance > 0:
+                daily = round(distance / days, 1)
+        ctx[vid] = (max(latest, default=None), daily)
+    return ctx
+
+
 def _vehicle_context(db: Session, v: Vehicle) -> tuple:
-    led = load_ledger(db, v)
-    obs = odo_observations(led, load_expenses(db, v.id))
-    return latest_odo_of(obs, v), avg_daily_km(obs, localnow().date())
+    return _vehicle_contexts(db, {v.id: v}, {v.id})[v.id]
 
 
 def reminder_dict(r: Reminder, ctx: Optional[tuple], muted: bool, vehicle: Optional[Vehicle] = None) -> dict:
@@ -257,16 +289,40 @@ def reminder_dict(r: Reminder, ctx: Optional[tuple], muted: bool, vehicle: Optio
     }
 
 
-def collect_reminders(db: Session, user: User, vehicle_id: Optional[int] = None) -> list[dict]:
-    vids = [vehicle_id] if vehicle_id else my_vehicle_ids(db, user)
-    if vehicle_id:
+def _reminder_query(db, user, vehicle_id):
+    if vehicle_id is not None:
         require_vehicle(db, user, vehicle_id)
-    q = select(Reminder).where(or_(Reminder.vehicle_id.in_(vids),
-                                   (Reminder.vehicle_id.is_(None)) & (Reminder.owner_user_id == user.id)))
-    rows = list(db.scalars(q))
-    muted = set(db.scalars(select(ReminderMute.reminder_id).where(ReminderMute.user_id == user.id)))
-    vehicles = {v.id: v for v in db.scalars(select(Vehicle).where(Vehicle.id.in_(vids)))}
-    ctx = {vid: _vehicle_context(db, v) for vid, v in vehicles.items()}
+        scope = Reminder.vehicle_id == vehicle_id
+    else:
+        scope = Reminder.vehicle_id.in_(select(VehicleMember.vehicle_id).where(VehicleMember.user_id == user.id))
+    return select(Reminder).where(or_(scope, (Reminder.vehicle_id.is_(None)) & (Reminder.owner_user_id == user.id)))
+
+
+def _mute_query(user):
+    return select(ReminderMute.reminder_id).where(ReminderMute.user_id == user.id)
+
+
+def collect_reminders(db: Session, user: User, vehicle_id: Optional[int] = None, *,
+                      active_only=False, due_only=False, known_ctx=None) -> list[dict]:
+    query = _reminder_query(db, user, vehicle_id)
+    if active_only or due_only:
+        query = query.where(Reminder.is_active.is_(True))
+    mute_query = _mute_query(user)
+    if due_only:
+        query = query.where(Reminder.id.not_in(mute_query))
+    rows = list(db.scalars(query))
+    if due_only:
+        today = localnow().date()
+        rows = [r for r in rows if r.due_odometer_km is not None or
+                (r.due_date is not None and (r.due_date - today).days <= r.lead_days)]
+    if not rows:
+        return []
+    muted = set() if due_only else set(db.scalars(mute_query))
+    vids = {r.vehicle_id for r in rows if r.vehicle_id is not None}
+    vehicles = {v.id: v for v in db.scalars(select(Vehicle).where(Vehicle.id.in_(vids)))} if vids else {}
+    ctx = dict(known_ctx or {})
+    missing = {vid: v for vid, v in vehicles.items() if vid not in ctx}
+    ctx.update(_vehicle_contexts(db, missing, {r.vehicle_id for r in rows if r.due_odometer_km is not None}))
     out = [reminder_dict(r, ctx.get(r.vehicle_id), r.id in muted, vehicles.get(r.vehicle_id)) for r in rows]
     order = {"overdue": 0, "soon": 1, "ok": 2, "inactive": 3}
     out.sort(key=lambda x: (order[x["status"]], x["next_date"] or "9999", x["km_left"] if x["km_left"] is not None else 1e9))
@@ -278,15 +334,37 @@ def reminder_templates():
     return REMINDER_TEMPLATES
 
 
-@router.get("/reminders")
+@router.get("/reminders", dependencies=[Depends(read_snapshot)])
 def list_reminders(vehicle_id: Optional[int] = None, user: User = Depends(get_current_user),
                    db: Session = Depends(get_db)):
     return collect_reminders(db, user, vehicle_id)
 
 
-@router.get("/reminders/due")
-def due_count(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    items = [r for r in collect_reminders(db, user) if r["status"] in ("soon", "overdue") and not r["muted"]]
+@router.get("/reminders/due", dependencies=[Depends(read_snapshot)])
+def due_count(user: User = Depends(get_current_user), db: Session = Depends(get_db), count_only: bool = False):
+    if count_only:
+        # The bell displays only a count. An already due date needs no odometer/ETA at all.
+        rows = db.execute(_reminder_query(db, user, None).where(Reminder.is_active.is_(True),
+                          Reminder.id.not_in(_mute_query(user))).with_only_columns(
+                          Reminder.vehicle_id, Reminder.due_date, Reminder.lead_days, Reminder.due_odometer_km,
+                          Reminder.lead_km))
+        count, distances = 0, []
+        today = localnow().date()
+        for vid, due, days, odo, lead in rows:
+            if due is not None and (due - today).days <= days:
+                count += 1
+            elif vid is not None and odo is not None:
+                distances.append((vid, odo, lead))
+        if distances:
+            ids = {vid for vid, _, _ in distances}
+            vehicles = {v.id: v for v in db.scalars(select(Vehicle).where(Vehicle.id.in_(ids)))}
+            ctx = _vehicle_contexts(db, vehicles, set())
+            for vid, odo, lead in distances:
+                actual = ctx.get(vid, (None, None))[0]
+                if actual is not None and round(odo - actual, 1) <= lead:
+                    count += 1
+        return {"count": count}
+    items = [r for r in collect_reminders(db, user, due_only=True) if r["status"] in ("soon", "overdue") and not r["muted"]]
     return {"count": len(items), "items": items[:5]}
 
 

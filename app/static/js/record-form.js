@@ -8,6 +8,8 @@ import {
   FUEL_GRADES,
   SNAPSHOT_TAGS,
   currentVehicle,
+  forgetVehicle,
+  offlineCanEdit,
   emit,
   gradeLabel,
   pref,
@@ -35,8 +37,10 @@ import {
   toNum,
   todayISO,
   uuid,
+  visibleTiming,
 } from "./util.js";
 
+const NO_VEHICLE_ACCESS = "这辆车已不可访问，当前表单不能提交。已输入的内容仍保留在这里。";
 const KIND_TITLE = { fuel: "加油", charge: "充电", snapshot: "状态快照", expense: "费用" };
 // 自动推算的字段 → 引擎里的估算字段名
 const EST_NAME = {
@@ -88,19 +92,23 @@ function fuelUnit(v) {
   return pref("fuel_unit", v.fuel_gauge_mode === "liters" ? "liters" : "pct");
 }
 
-function placeChips(places, kind) {
+function placeButtons(places, kind) {
   const filtered = places.filter((p) => {
     if (kind === "fuel") return p.kind !== "home_charger" && p.kind !== "charge_station";
     if (kind === "charge") return p.kind !== "gas_station";
     return true;
   });
   const top = filtered.slice(0, 6);
+  return top.map((p) => html`<button type="button" class="chip sm" data-v="${p.id}" data-name="${p.name}">${raw(icon(p.kind === "home_charger" ? "home" : p.kind === "gas_station" ? "fuel" : p.kind === "charge_station" ? "bolt" : "pin", 14))}${p.name}</button>`);
+}
+
+function placeChips(places, kind) {
   const geo = window.isSecureContext && "geolocation" in navigator;
   return html`<div class="field" data-f="place"><label>地点
       ${geo ? html`<button type="button" class="link-btn tiny" data-geo style="margin-left:auto">${raw(icon("pin", 14))} 定位</button>` : ""}</label>
     <div class="chips" data-place-chips>
       <button type="button" class="chip sm on" data-v="">不记录</button>
-      ${top.map((p) => html`<button type="button" class="chip sm" data-v="${p.id}" data-name="${p.name}">${raw(icon(p.kind === "home_charger" ? "home" : p.kind === "gas_station" ? "fuel" : p.kind === "charge_station" ? "bolt" : "pin", 14))}${p.name}</button>`)}
+      ${placeButtons(places, kind)}
       <button type="button" class="chip sm" data-v="__other">${raw(icon("plus", 14))}其他…</button>
     </div>
     <div class="place-save hidden"><button type="button" class="link-btn tiny" data-save-place></button></div></div>`;
@@ -142,21 +150,30 @@ function moneyTriple(kind) {
 /**
  * 打开记录表单。record 为编辑对象（含 type=record/expense）；finish=true 表示结束一条「充电中」。
  */
-export async function openRecordForm({ kind = "fuel", record = null, finish = false, vehicle = null, preset = {}, queuedItem = null } = {}) {
+export async function openRecordForm({ kind = "fuel", record = null, finish = false, vehicle = null, preset = {}, queuedItem = null, started = performance.now(), opened = started } = {}) {
   if (queuedItem) record = { ...queuedItem.body, type: queuedItem.url === "/api/expenses" ? "expense" : "record" };
   const v = vehicle || (record ? state.vehicles.find((x) => x.id === record.vehicle_id) : currentVehicle());
   if (!v) return;
+  if (state.offlineOnly && !offlineCanEdit(v.id)) { toast("请联网核对车辆权限后再记账"); return; }
   if (record) kind = record.type === "expense" ? "expense" : record.kind;
   const isEdit = !!record;
   const kinds = [v.has_fuel && "fuel", v.has_elec && "charge", "snapshot", "expense"].filter(Boolean);
   if (!kinds.includes(kind)) kind = kinds[0];
 
-  const st = { ownerId: state.user?.id, queuedItem, coords: record ? { lat: record.lat, lng: record.lng } : null, kind, prefill: null, place: null, est: new Set(), estSticky: new Set(), lastEdited: [], time: null, record };
+  const st = { ownerId: state.user?.id, queuedItem, started, opened, coords: record ? { lat: record.lat, lng: record.lng } : null, kind, prefill: null, place: null, est: new Set(), estSticky: new Set(), lastEdited: [], time: null, record };
 
+  // A cross-tab login change can reload a form before its debounced draft write.
+  const flushDraft = () => finishDraft(st, true);
+  window.addEventListener("pagehide", flushDraft);
   const titleOf = (k) => (k === "expense" ? "记费用" : KIND_TITLE[k]);
   await sheet({
     title: queuedItem ? "编辑本机待同步记录" : isEdit ? (finish ? "结束充电" : "编辑" + KIND_TITLE[kind]) : titleOf(kind),
-    onClose() { finishDraft(st, true); st.dismissDraft?.(); },
+    onClose() {
+      window.removeEventListener("pagehide", flushDraft);
+      st.stopHints?.();
+      flushDraft();
+      st.dismissDraft?.();
+    },
     render(body, ctx) {
       body.innerHTML = String(html`
         ${!isEdit ? html`<div class="segmented kind-seg" style="margin-bottom:14px">${kinds.map((k) =>
@@ -166,10 +183,12 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
       if (seg) {
         seg.addEventListener("click", (e) => {
           const b = e.target.closest("button[data-v]");
-          if (!b || b.dataset.v === st.kind || st.submitting) return;
+          if (!b || b.dataset.v === st.kind || st.submitting || st.accessLost) return;
+          const keep = snapshotCommon(body, st);
+          if (keep.unresolvedTrip) { toast("尚无上一笔里程，请先填总里程再切换类型"); return; }
           $$("button", seg).forEach((x) => x.classList.toggle("on", x === b));
           finishDraft(st, true);
-          const keep = snapshotCommon(body, st);
+          st.started = performance.now();
           st.clientId = null;
           st.coords = null;
           st.kind = b.dataset.v;
@@ -188,10 +207,14 @@ function snapshotCommon(body, st) {
   const base = trip ? formNeighbors(st, f.occurred_at.value).prev?.[1] : null;
   const odo = toNum(f.odometer_km?.value);
   const total = trip ? (base != null && odo != null ? base + odo : null) : odo;
-  return { occurred_at: f.occurred_at?.value, odometer_km: total, note: f.note?.value };
+  return { occurred_at: f.occurred_at?.value, odometer_km: total, unresolvedTrip: trip && odo != null && base == null, note: f.note?.value };
 }
 
-async function renderForm(body, ctx, v, st, { record, finish = false, keep = null, preset = {} }) {
+function renderForm(body, ctx, v, st, { record, finish = false, keep = null, preset = {} }) {
+  st.stopHints?.();
+  st.stopHints = st.resumeHints = null;
+  st.hintsLoading = false;
+  st.near = null;
   st.dismissDraft?.();
   st.dismissDraft = null;
   // 类型切换时丢弃旧表单及其监听器，避免旧费用草稿处理器写入新的加油表单。
@@ -209,24 +232,14 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
   st.place = null;
   st.limitSoc = record?.charge_to_limit ? record.soc_after_pct : null;
   st.limitSocIsUser = st.limitSoc != null && !st.estSticky.has("soc_after");
-  form.innerHTML = `<div class="skeleton" style="height:220px"></div>`;
-  ctx.setFoot("");
-  const request = Symbol();
-  st.prefillRequest = request;
-  let prefill;
-  try {
-    prefill = await api(`/api/records/prefill?vehicle_id=${v.id}&kind=${kind}&timeline=true`);
-  } catch (e) {
-    prefill = { places: [], recent_notes: [] };
-    if (e.status !== 0 && st.prefillRequest === request && form.isConnected) toastError(e);
-  }
-  if (st.prefillRequest !== request || !form.isConnected) return;
-  st.prefill = prefill;
+  // Render real inputs and restore drafts synchronously. Hints never replace the form.
+  st.prefill = { places: [], recent_notes: [] };
   const time = record?.occurred_at || keep?.occurred_at || localISO();
   const detailed = v.record_style !== "simple";
 
   if (kind === "expense") {
-    renderExpense(form, ctx, v, st, { record, time, keep, preset });
+    const update = renderExpense(form, ctx, v, st, { record, time, keep, preset });
+    bindFormHints(form, ctx, v, st, record, update);
     return;
   }
 
@@ -247,7 +260,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
     ${record?.status === "in_progress" && kind === "charge" && !finish ? html`<p class="callout">这笔记录仍在充电中。保存修改不会结束充电，也不会计入能耗。</p>` : ""}
     ${kind === "charge" && !record ? html`<div class="callout" data-start-charge>${raw(icon("plug", 18))}<span class="grow">正在充电？先记开始，拔枪时再补结束</span><button type="button" class="btn btn-sm btn-soft">开始充电</button></div>` : ""}
     ${kind === "snapshot" ? html`<p class="hint-text">${raw(icon("info", 16))}出发前、长时间停车前后记一下，可以把哨兵等静置耗电单独统计出来。电量和油量记得哪个填哪个，不确定的留空。</p>` : ""}
-    ${!record && p?.last ? html`<div class="row between"><span class="tiny muted">上次：${fmtDate(p.last.occurred_at)} ${p.last.place_name || ""}</span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
+    ${!record ? html`<div class="row between hidden" data-previous><span class="tiny muted"></span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
     ${timeField(time)}
     ${odoField()}
     ${kind === "fuel" ? html`
@@ -273,7 +286,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
       ${kind !== "snapshot" ? html`<label class="switch"><span class="switch-text"><span>这之前有漏记的${kind === "fuel" ? "加油" : "充电"}</span><small>勾选后跳过上一段能耗计算，避免拉高平均值</small></span><input type="checkbox" name="missed_before"><span class="track"></span></label>` : ""}
     </div></details>
     <div class="field"><label>备注</label>
-      ${p?.recent_notes?.length ? html`<div class="chips" data-notes>${p.recent_notes.map((n) => html`<button type="button" class="chip sm" data-v="${n}">${n}</button>`)}</div>` : ""}
+      <div class="chips hidden" data-notes></div>
       <textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
     <div class="form-error"></div>`);
 
@@ -295,6 +308,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
   if (again) again.onclick = (e) => save(form, ctx, v, st, { record, again: true, btn: e.currentTarget });
   const sc = $("[data-start-charge] button", form);
   if (sc) sc.onclick = (e) => save(form, ctx, v, st, { record: null, startOnly: true, btn: e.currentTarget });
+  bindFormHints(form, ctx, v, st, record, () => recompute(form, v, st));
 }
 
 function hasMore(r, kind) {
@@ -580,6 +594,7 @@ function syncLevel(inp) {
 function setPlace(form, v, st, place, { defaults = true } = {}) {
   st.place = place;
   const pc = $("[data-place-chips]", form);
+  if (!pc) return;
   let chip = place?.id ? $(`.chip[data-v="${place.id}"]`, pc) : null;
   $$(".chip", pc).forEach((c) => c.classList.remove("on"));
   if (!place) {
@@ -619,34 +634,37 @@ function setPlace(form, v, st, place, { defaults = true } = {}) {
 }
 
 async function pickPlace(form, v, st) {
-  const places = st.prefill.places || [];
+  let draw;
   const res = await sheet({
     title: "选择地点",
+    onClose() { form.removeEventListener("places-ready", draw); },
     render(body, ctx) {
       body.innerHTML = String(html`<div class="field"><input class="input" placeholder="搜索或输入新地点名称" data-q></div>
         <div class="list card flush" style="margin-top:12px" data-list></div>`);
       const q = $("[data-q]", body);
       const list = $("[data-list]", body);
-      const draw = () => {
+      draw = () => {
+        const places = st.prefill.places;
         const t = q.value.trim();
         const hits = places.filter((p) => !t || p.name.includes(t));
         list.innerHTML = String(html`${t && !places.some((p) => p.name === t) ? html`<button class="list-item" data-new>${raw(`<span class="ico sm brand">${icon("plus", 16)}</span>`)}<span class="grow">使用「${t}」<div class="tiny muted">只记在这条记录里</div></span></button>` : ""}
           ${hits.map((p) => html`<button class="list-item" data-id="${p.id}"><span class="ico sm">${raw(icon("pin", 16))}</span><span class="grow">${p.name}<div class="tiny muted">${p.use_count ? `用过 ${p.use_count} 次` : ""}</div></span></button>`)}
           ${!hits.length && !t ? html`<div class="empty small">还没有常用地点，直接输入名称即可</div>` : ""}`);
       };
+      form.addEventListener("places-ready", draw);
       q.addEventListener("input", draw);
       q.addEventListener("keydown", (e) => e.key === "Enter" && q.value.trim() && ctx.close({ id: null, name: q.value.trim() }));
       list.addEventListener("click", (e) => {
         const b = e.target.closest(".list-item");
         if (!b) return;
         if (b.dataset.new != null) ctx.close({ id: null, name: q.value.trim() });
-        else ctx.close(places.find((p) => String(p.id) === b.dataset.id));
+        else ctx.close(st.prefill.places.find((p) => String(p.id) === b.dataset.id));
       });
       draw();
       setTimeout(() => q.focus(), 250);
     },
   });
-  if (res && form.isConnected && !st.submitting) { setPlace(form, v, st, res); saveDraft(form, v, st); }
+  if (res && form.isConnected && state.user?.id === st.ownerId && !st.submitting) { setPlace(form, v, st, res); saveDraft(form, v, st); }
 }
 
 function locate(form, v, st) {
@@ -694,7 +712,7 @@ function applyDefaults(form, v, st, kind, keep, preset) {
   if (pref("place_default", "none") === "top" && st.prefill.places?.length && kind !== "snapshot") {
     setPlace(form, v, st, st.prefill.places[0]);
   }
-    $$("[data-t]", form)[0]?.classList.add("on");
+  $$("[data-t]", form)[0]?.classList.add("on");
 }
 
 function fillRecord(form, v, st, r, finish) {
@@ -963,30 +981,100 @@ function recompute(form, v, st) {
 }
 
 function formNeighbors(st, time) {
-  let prev = null;
-  let next = null;
-  let same = null;
-  let soc = null;
-  if (!time) return { prev, next, same, soc };
-  const minute = time.slice(0, 16);
-  const expense = st.kind === "expense";
-  const timeline = st.prefill?.timeline || [];
-  const ownIndex = st.record ? timeline.findIndex((p) => p.id === st.record.id && !!p.expense === expense) : -1;
-  const sameMinuteBoundary = timeline[ownIndex]?.time === minute ? ownIndex : Infinity;
-  for (const [i, p] of timeline.entries()) {
-    if (i === ownIndex) continue;
-    const before = p.time < minute || (p.time === minute && i < sameMinuteBoundary);
-    if (before) {
-      if (p.odo != null) prev = [p.time, p.odo];
-      if (p.soc != null) soc = p.soc;
-      if (p.same) same = p.same;
-    } else if (p.odo != null && !next) {
-      next = [p.time, p.odo];
-    }
+  return st.near && st.near.at === time?.slice(0, 16) ? st.near : {};
+}
+
+export function bindFormHints(form, ctx, v, st, record, update) {
+  const active = () => form.isConnected && state.user?.id === st.ownerId && !ctx.root.querySelector(".sheet.closing");
+  visibleTiming("form-interactive", st.started, active);
+  if (st.opened != null) {
+    visibleTiming("add-to-form-interactive", st.opened, active);
+    st.opened = null;
   }
-  const delivery = st.prefill?.delivery_odo;
-  if (!prev && delivery?.[0] < minute.slice(0, 10)) prev = delivery;
-  return { prev, next, same, soc };
+  if (state.offlineOnly) return;
+  let touched = false, placeTouched = false, minute, controller, optionsLoaded = false, retryAt = 0;
+  st.stopHints = () => {
+    controller?.abort();
+    if (st.hintsLoading) minute = undefined;
+    st.hintsLoading = false;
+  };
+  st.resumeHints = refresh;
+  function refresh() {
+    const at = form.occurred_at.value.slice(0, 16);
+    if (st.accessLost || st.submitting || !active()) return;
+    if (at === minute && (!retryAt || Date.now() < retryAt)) return;
+    minute = at;
+    retryAt = 0;
+    st.hintsLoading = false;
+    controller?.abort();
+    const current = controller = new AbortController();
+    st.near = null;
+    const previous = $("[data-previous]", form);
+    previous?.classList.add("hidden");
+    update();
+    if (!at || !form.occurred_at.validity.valid) return;
+    const p = new URLSearchParams({vehicle_id: v.id, kind: st.kind, at, options: !optionsLoaded});
+    if (record?.id) p.set("editing_id", record.id);
+    st.hintsLoading = true;
+    api("/api/records/form-context?" + p, {signal: current.signal,
+      headers: {"X-Voltane-Account": String(st.ownerId)}}).then(d => {
+      if (!active() || current.signal.aborted || d.at !== form.occurred_at.value.slice(0, 16)) return;
+      st.hintsLoading = false;
+      st.near = d;
+      if (d.same && previous) {
+        previous.querySelector("span").textContent = "上次：" + fmtDate(d.same.occurred_at) + " " + (d.same.place_name || "");
+        previous.classList.remove("hidden");
+      }
+      if (!optionsLoaded && Array.isArray(d.places)) {
+        optionsLoaded = true;
+        st.prefill.k = d.k;
+        const created = st.prefill.places.filter(p => !d.places.some(x => x.id === p.id));
+        st.prefill.places = created.concat(d.places);
+        const chips = $("[data-place-chips]", form);
+        if (chips) {
+          const other = chips.querySelector('[data-v="__other"]');
+          other.insertAdjacentHTML("beforebegin", placeButtons(st.prefill.places, st.kind).map(String).join(""));
+          if (st.place) {
+            chips.querySelector(".chip.tmp")?.remove();
+            setPlace(form, v, st, st.prefill.places.find(p => p.id === st.place.id) || st.place, { defaults: false });
+          } else if (!record && !placeTouched && !st.dismissDraft &&
+                     pref("place_default", "none") === "top" && st.prefill.places.length) {
+            setPlace(form, v, st, st.prefill.places[0], { defaults: !touched });
+          }
+        }
+        form.dispatchEvent(new Event("places-ready"));
+        const notes = $("[data-notes]", form);
+        if (notes && d.recent_notes?.length) {
+          notes.innerHTML = String(html`${d.recent_notes.map(n => html`<button type="button" class="chip sm" data-v="${n}">${n}</button>`)}`);
+          notes.classList.remove("hidden");
+        }
+      }
+      update();
+    }).catch(e => {
+      if (!current.signal.aborted && active()) {
+        st.hintsLoading = false;
+        if (e.status === 404 && e.detail === "车辆不存在") {
+          st.accessLost = true;
+          ctx.foot.inert = true;
+          form.querySelector(".form-error").textContent = NO_VEHICLE_ACCESS;
+          form.querySelector("[data-start-charge] button")?.setAttribute("disabled", "");
+          ctx.body.querySelectorAll(".kind-seg button").forEach(b => { b.disabled = true; });
+          forgetVehicle(v.id);
+          return;
+        }
+        // A disconnected phone must not retry the same hint on every keystroke.
+        // Changing the timestamp still requests its own baseline immediately.
+        retryAt = Date.now() + 5000;
+        if (e.status !== 0) toastError(e);
+      }
+    });
+  }
+  for (const event of ["input", "change", "click"]) form.addEventListener(event, e => {
+    touched = true;
+    if (e.target.closest?.("[data-place-chips], [data-geo], [data-save-place]")) placeTouched = true;
+    refresh();
+  });
+  refresh();
 }
 
 function updateOdoDelta(form, st) {
@@ -1106,7 +1194,8 @@ function collect(form, v, st, { startOnly = false, finish = false } = {}) {
 function validate(form, b, st) {
   if (!form.occurred_at.value) return "请选择记录时间";
   if (form.trip_mode?.checked && !form.odo_unknown?.checked && !formNeighbors(st, form.occurred_at.value).prev) {
-    return "没有上次里程，请取消「按本次行驶输入」后填写总里程";
+    return st.hintsLoading ? "正在核对所选时间的上一笔里程，请稍后保存或填写总里程"
+      : "没有上次里程，请取消「按本次行驶输入」后填写总里程";
   }
   if (b.odometer_km == null && !form.odo_unknown?.checked) return "请填写里程，或勾选「不确定里程」";
   if (b.kind === "snapshot" && b.odometer_km == null && b.soc_before_pct == null && b.fuel_level_before_pct == null) return "快照至少要填里程、电量或油量中的一项";
@@ -1121,6 +1210,8 @@ function validate(form, b, st) {
 function submitting(form, ctx, st, btn, on) {
   if (!on && ctx.root.querySelector(".sheet.closing")) return;
   st.submitting = on;
+  if (on) st.stopHints?.();
+  else st.resumeHints?.();
   form.inert = ctx.foot.inert = on;
   const tabs = $(".kind-seg", ctx.body);
   if (tabs) tabs.inert = on;
@@ -1139,6 +1230,7 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
   if (st.submitting) return;
   const errEl = $(".form-error", form);
   if (state.user?.id !== st.ownerId) { errEl.textContent = "账号已切换，未提交"; return; }
+  if (st.accessLost || (state.offlineOnly && !offlineCanEdit(v.id))) { errEl.textContent = NO_VEHICLE_ACCESS; return; }
   const body = collect(form, v, st, { startOnly, finish });
   const err = validate(form, body, st);
   errEl.textContent = err;
@@ -1389,6 +1481,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
     if (st.submitting) return;
     const err = $(".form-error", form);
     if (state.user?.id !== st.ownerId) { err.textContent = "账号已切换，未提交"; return; }
+    if (st.accessLost || (state.offlineOnly && !offlineCanEdit(v.id))) { err.textContent = NO_VEHICLE_ACCESS; return; }
     if (!form.occurred_at.value) { err.textContent = "请选择记录时间"; return; }
     if (category === "insurance" && form.period_start.value && form.period_end.value && form.period_end.value < form.period_start.value) {
       err.textContent = "保险止期不能早于起期"; return;
@@ -1450,6 +1543,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   };
   $("[data-save]", ctx.foot).onclick = (e) => submitExpense(false, e.currentTarget);
   $("[data-again]", ctx.foot)?.addEventListener("click", (e) => submitExpense(true, e.currentTarget));
+  return updatePlaceholder;
 }
 
 export { durationText, todayISO };

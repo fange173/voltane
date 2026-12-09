@@ -41,10 +41,11 @@ export async function render() {
   const path = location.pathname;
   const query = Object.fromEntries(new URLSearchParams(location.search));
   const m = match(path);
-  current = { path, query, ...(m || {}) };
+  const started = current ? performance.now() : 0;
+  current = { path, query, started, ...(m || {}) };
   beforeRender?.(current);
   if (!m) return notFound?.(current);
-  return m.handler({ params: m.params, query, path });
+  return m.handler(current);
 }
 
 export const currentRoute = () => current;
