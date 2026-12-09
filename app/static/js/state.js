@@ -3,6 +3,7 @@ import { api, store } from "./util.js";
 
 export const state = {
   user: null,
+  offlineOnly: false,
   vehicles: [],
   vid: null,
   dueCount: 0,
@@ -69,8 +70,27 @@ export function canEdit(v = currentVehicle()) {
   return !!v && (v.role === "owner" || v.role === "editor") && !v.is_archived;
 }
 
+const LOCAL_IDENTITY = "offline-context-v1";
+export function rememberOffline(user, vehicles) {
+  if (!user?.id || user.must_change_password) { forgetOffline(); return; }
+  const fields = ["id", "name", "has_fuel", "has_elec", "record_style", "charge_limit_pct",
+    "battery_usable_kwh", "tank_capacity_l", "fuel_gauge_mode", "fuel_gauge_bars", "default_fuel_grade", "default_charge_type"];
+  store.set(LOCAL_IDENTITY, { user: { id: user.id, username: user.username, name: user.name },
+    vehicles: vehicles.filter(v => canEdit(v)).map(v => Object.fromEntries(fields.map(k => [k, v[k]]))) });
+}
+
+export function lastOffline() {
+  const ctx = store.get(LOCAL_IDENTITY);
+  return Number.isSafeInteger(ctx?.user?.id) && ctx.user.id > 0 && typeof ctx.user.username === "string" && Array.isArray(ctx.vehicles) ? ctx : null;
+}
+export const forgetOffline = () => store.del(LOCAL_IDENTITY);
+
 export async function loadVehicles(prefetched = null) {
-  state.vehicles = prefetched || (await api("/api/vehicles"));
+  const uid = state.user?.id;
+  const vehicles = prefetched || (await api("/api/vehicles", { headers: uid ? { "X-Voltane-Account": String(uid) } : {} }));
+  if (uid !== state.user?.id) throw new Error("账号已切换，请重新打开");
+  state.vehicles = vehicles;
+  rememberOffline(state.user, state.vehicles);
   const saved = store.get("vid") ?? state.user?.settings?.default_vehicle_id;
   const ok = (id) => state.vehicles.some((v) => v.id === id);
   if (!ok(state.vid)) {

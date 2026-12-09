@@ -1,66 +1,40 @@
-/* Voltane Service Worker — 只缓存应用壳；/api/** 一律走网络，离线时由前端发件箱兜底 */
-const CACHE = "voltane-shell-v18";
-const SHELL = [
-  "/",
-  "/static/style.css",
-  "/static/js/main.js",
-  "/static/js/home.js",
-  "/static/js/shell.js",
-  "/static/js/state.js",
-  "/static/js/router.js",
-  "/static/js/ui.js",
-  "/static/js/util.js",
-  "/static/js/icons.js",
-  "/static/icon.svg",
-  "/static/icon-192.png",
-  "/manifest.webmanifest",
-];
+/* 只缓存无用户数据的应用壳；身份、账本、统计及 /api/ 响应不进缓存。 */
+const CACHE = "voltane-shell-v19";
+const MODULES = ["auth", "charts", "home", "icons", "local-entries", "main", "me", "outbox",
+  "record-form", "records", "reminders", "router", "shell", "state", "stats", "ui", "util", "vehicles"];
+const SHELL = ["/", "/static/style.css", "/static/icon.svg", "/static/icon-192.png", "/manifest.webmanifest",
+  ...MODULES.map(name => "/static/js/" + name + ".js")];
 
-self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+self.addEventListener("install", e => {
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
-
-self.addEventListener("activate", (e) => {
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-  );
+self.addEventListener("activate", e => {
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith("voltane-shell-") && k !== CACHE)
+    .map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
-
-self.addEventListener("fetch", (e) => {
+self.addEventListener("fetch", e => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== location.origin || url.pathname.startsWith("/api/")) return;
-  // 页面导航：网络优先，离线时回退到缓存的应用壳
   if (req.mode === "navigate") {
-    e.respondWith(fetch(req).catch(() => caches.match("/")));
+    e.respondWith(fetch(req).then(async res => [502, 503, 504].includes(res.status)
+      ? (await (await caches.open(CACHE)).match("/")) || res : res)
+      .catch(async () => (await caches.open(CACHE)).match("/")));
     return;
   }
-  // 带版本戳的静态资源及图片/图标：缓存优先，未命中再拉网络
-  if (url.searchParams.has("v") || /\.(?:svg|png|webp|ico)$/.test(url.pathname)) {
-    e.respondWith(
-      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      }))
-    );
-    return;
-  }
-  // 无版本号 JS 模块：网络优先（保证同批更新），离线时用缓存
-  e.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() => caches.match(req, { ignoreSearch: true }))
-  );
+  if (!SHELL.includes(url.pathname)) return;
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    try {
+      const res = await fetch(req);
+      if ([502, 503, 504].includes(res.status)) return (await cache.match(url.pathname)) || res;
+      if (res.ok && !res.redirected && res.type === "basic") await cache.put(url.pathname, res.clone()).catch(() => {});
+      return res;
+    } catch (e) {
+      const saved = await cache.match(url.pathname);
+      if (saved) return saved;
+      throw e;
+    }
+  })());
 });

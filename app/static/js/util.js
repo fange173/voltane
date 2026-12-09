@@ -9,12 +9,15 @@ export class ApiError extends Error {
 }
 
 let onUnauthorized = null;
+let localOnly = false;
+export function restrictToLocal() { localOnly = true; }
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = fn;
 }
 
 /** JSON 请求；401 走全局回登录页（登录/注册接口除外）。网络错误抛 ApiError(0)。 */
 export async function api(path, { method = "GET", body, headers = {}, raw = false, form } = {}) {
+  if (localOnly) throw new ApiError(0, "离线记账模式，请联网核对账号后同步");
   const opts = { method, headers: { ...headers }, credentials: "same-origin" };
   if (form) {
     opts.body = form;

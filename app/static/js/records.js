@@ -95,8 +95,11 @@ export function bindRows(root) {
     const r = e.target.closest(".rec-row");
     if (r?.dataset.duplicate) {
       const id = r.dataset.duplicate;
+      const uid = state.user?.id;
+      const snapshot = pending(uid).find(it => it.body.client_id === id && it.duplicate);
+      if (!snapshot) return;
       confirmDialog({ title: "这是一笔不同的记录吗？", message: "已有相似记录。确认是另一笔才保存；取消会保留待同步记录。", ok: "仍然保存" })
-        .then((yes) => yes && confirmDuplicate(id)).catch(toastError);
+        .then((yes) => yes && confirmDuplicate(id, uid, snapshot)).catch(toastError);
       return;
     }
     if (!r || !r.dataset.id) return;
@@ -139,7 +142,9 @@ export async function recordsPage({ query: routeQuery } = {}) {
       <div class="search-box"><span class="muted">${raw(icon("search", 18))}</span><input class="input" id="rec-q" placeholder="搜索地点、备注" value="${query}"></div>
     </div>
     ${estimatedOnly ? html`<p class="tiny muted">筛选：里程估算</p>` : ""}
+    <button class="btn btn-sm" id="rec-local">本机待同步记录</button>
     <div id="rec-list">${skeleton(6, 64)}</div>`);
+  $("#rec-local").onclick = () => import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
   $("#rec-filters").addEventListener("click", (e) => {
     const c = e.target.closest("[data-v]");
     if (!c || c.dataset.v === filter) return;
@@ -164,6 +169,7 @@ export async function recordsPage({ query: routeQuery } = {}) {
   const list = $("#rec-list");
   bindRows(list);
   let items = null;
+  let remoteError = "";
   let next = null;
   let request = 0;
   // 月份里程用统计接口的口径（按里程表插值分摊），和概览、里程页一致
@@ -190,11 +196,16 @@ export async function recordsPage({ query: routeQuery } = {}) {
     try {
       const r = await api("/api/records?" + p);
       if (id !== request || !list.isConnected) return;
+      remoteError = "";
       items = (items || []).concat(r.items);
       next = r.next;
       draw();
     } catch (e) {
-      if (id === request && list.isConnected) list.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
+      if (id === request && list.isConnected) {
+        items ??= [];
+        remoteError = e.message || "网络连接失败";
+        draw();
+      }
     }
   };
   const draw = () => {
@@ -206,8 +217,8 @@ export async function recordsPage({ query: routeQuery } = {}) {
     if (!all.length) {
       list.innerHTML = String(emptyState({
         ico: "list",
-        title: estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
-        text: filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
+        title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
+        text: remoteError ? "本机待同步记录仍可从上方入口查看" : filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
       }));
       return;
     }
@@ -217,7 +228,7 @@ export async function recordsPage({ query: routeQuery } = {}) {
       if (!groups.has(m)) groups.set(m, []);
       groups.get(m).push(it);
     }
-    list.innerHTML = String(html`${[...groups].map(([m, arr]) => html`
+    list.innerHTML = String(html`${remoteError ? html`<p class="callout warn">未能读取服务器记录：${remoteError}</p>` : ""}${[...groups].map(([m, arr]) => html`
       <section class="month-group">
         <div class="month-head"><b>${m.replace("-", " 年 ")} 月</b><span>${monthSummary(arr, monthKm[m], { partial: Boolean(filter || query || next) })}</span></div>
         <div class="card flush list">${arr.map((it) => itemRow(it))}</div>

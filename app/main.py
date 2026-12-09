@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, text
 from sqlalchemy.orm import Session
 
-from app.auth import warn_if_weak_secret
+from app.auth import validate_signing_key
 from app.database import ActivityLog, Expense, Record, SessionLocal, get_db, init_db, localnow, utcnow
 from app.routers import admin, auth, expenses, records, stats, vehicles
 
@@ -57,7 +57,7 @@ async def _jobs_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    warn_if_weak_secret()
+    validate_signing_key()
     init_db()
     task = asyncio.create_task(_jobs_loop()) if os.getenv("DISABLE_JOBS") != "1" else None
     yield

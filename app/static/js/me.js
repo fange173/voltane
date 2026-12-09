@@ -2,7 +2,7 @@
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { onLeave, refreshChrome, resetView, setNav, setTitle, view } from "./shell.js";
-import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, currentVehicle, emit, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
+import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, currentVehicle, emit, forgetOffline, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
 import { itemRow } from "./records.js";
 import { avatar, bindSegmented, confirmDialog, emptyState, promptDialog, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
 import { $, $$, api, esc, fmtDate, html, money, num, raw, toNum } from "./util.js";
@@ -34,6 +34,7 @@ export function mePage() {
       <a class="list-item" data-link href="/vehicles/new"><span class="ico sm brand">${raw(icon("plus", 16))}</span><span class="grow">添加车辆</span>${raw(icon("right", 16))}</a>
       <a class="list-item" data-link href="/me/join"><span class="ico sm brand">${raw(icon("key", 16))}</span><span class="grow">用邀请码加入车辆</span>${raw(icon("right", 16))}</a>
       <a class="list-item" data-link href="/me/places"><span class="ico sm">${raw(icon("pin", 16))}</span><span class="grow">常用地点与电价</span>${raw(icon("right", 16))}</a>
+      <button class="list-item" id="me-outbox"><span class="grow">本机待同步记录</span></button>
       <a class="list-item" data-link href="/me/data"><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">导入导出 · 回收站</span>${raw(icon("right", 16))}</a>
     </div>
 
@@ -55,17 +56,20 @@ export function mePage() {
     setVehicle(+b.dataset.vid);
     navigate("/vehicle");
   }));
+  $("#me-outbox", el).onclick = () => import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
   $("#me-edit", el).onclick = () => editProfile();
   $("#me-pwd", el).onclick = () => changePassword();
   $("#me-logout", el).onclick = async () => {
     if (!(await confirmDialog({ title: "退出登录？", ok: "退出" }))) return;
     await api("/api/auth/logout", { method: "POST" });
+    forgetOffline();
     location.href = "/";
   };
   $("#me-logout-all", el).onclick = async () => {
     if (!(await confirmDialog({ title: "退出所有设备？", message: "所有设备、浏览器和 App 上的登录都会失效，需要重新登录。", ok: "全部退出", danger: true }))) return;
     try {
       await api("/api/auth/logout-all", { method: "POST" });
+      forgetOffline();
       location.href = "/";
     } catch (ex) {
       toastError(ex);
@@ -320,7 +324,7 @@ export async function dataPage() {
     <div class="card flush list">
       <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">记录 CSV<div class="tiny muted">加油、充电、快照，Excel 可直接打开</div></span></a>
       <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=expenses_csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">费用 CSV</span></a>
-      <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=json" download><span class="ico sm brand">${raw(icon("download", 16))}</span><span class="grow">完整 JSON<div class="tiny muted">包含记录、费用、汇总、提醒，可以导回</div></span></a>
+      <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=json" download><span class="ico sm brand">${raw(icon("download", 16))}</span><span class="grow">单车 JSON<div class="tiny muted">记录、署名、费用、汇总、提醒及区间标记；不替代整库备份</div></span></a>
     </div>
     ${v.role === "owner" ? html`<div class="section-title"><span>导入到「${v.name}」</span></div>
       <div class="card stack"><p class="small muted">支持本应用导出的 JSON。导入的记录会标记「补录」，整批可以撤销。</p>
@@ -344,7 +348,7 @@ export async function dataPage() {
     try {
       const r = await api(`/api/import?vehicle_id=${v.id}`, { method: "POST", form: fd });
       emit("data-changed");
-      toast(`已导入 ${r.records} 条记录、${r.expenses} 笔费用、${r.summaries} 个汇总、${r.reminders} 个提醒`, { action: { label: "撤销", onClick: async () => {
+      toast(`已导入 ${r.records} 条记录、${r.expenses} 笔费用、${r.summaries} 个汇总、${r.reminders} 个提醒、${r.segment_marks || 0} 个区间标记`, { action: { label: "撤销", onClick: async () => {
         try {
           const undo = await api(`/api/import/${r.batch}?vehicle_id=${v.id}`, { method: "DELETE" });
           emit("data-changed");

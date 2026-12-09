@@ -238,6 +238,7 @@ class Record(Base):
     snapshot_tag: Mapped[Optional[str]] = mapped_column(String(16))
     note: Mapped[str] = mapped_column(Text, default="")
     import_batch_id: Mapped[Optional[str]] = mapped_column(String(32))
+    origin_author: Mapped[Optional[str]] = mapped_column(Text)  # 导入时保留署名，不作为权限依据
     created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     updated_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     version: Mapped[int] = mapped_column(Integer, default=1)
@@ -307,6 +308,7 @@ class Expense(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     client_id: Mapped[Optional[str]] = mapped_column(String(40), unique=True)
     import_batch_id: Mapped[Optional[str]] = mapped_column(String(32))
+    origin_author: Mapped[Optional[str]] = mapped_column(Text)  # 导入时保留署名，不作为权限依据
     created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     updated_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     version: Mapped[int] = mapped_column(Integer, default=1)
@@ -426,7 +428,14 @@ def _migrate_v3(conn) -> None:
     conn.execute(text("DROP TABLE invites_old"))
 
 
-MIGRATIONS = [(1, _migrate_v1), (2, _migrate_v2), (3, _migrate_v3)]
+def _migrate_v4(conn) -> None:
+    for table in ("records", "expenses"):
+        columns = {r[1] for r in conn.execute(text(f"PRAGMA table_info({table})"))}
+        if columns and "origin_author" not in columns:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN origin_author TEXT"))
+
+
+MIGRATIONS = [(1, _migrate_v1), (2, _migrate_v2), (3, _migrate_v3), (4, _migrate_v4)]
 
 
 def run_migrations() -> list[int]:

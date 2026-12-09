@@ -10,7 +10,7 @@
 - **自动校准电量**：根据充电记录学习「每 1% 电量对应多少度电」，不需要知道电池实际容量和充电损耗。
 - **哨兵 / 静置耗电单独统计**：「状态快照」记录停车前后的电量，行驶能耗和含静置的综合能耗分开显示；异常段自动提示，可打标签或排除。
 - **中途接入、记录不全也能用**：新车向导支持「已经开了一段时间」；历史汇总按合计补录；漏记自动识别、一键补录；结果按 A 精确 / B 估算 / C 粗略 / D 不足 分级回退，从不报错。
-- **多人共享一辆车**：车主 / 共同记录 / 只看三种角色，邀请码或邀请链接加入，记录署名、动态、并发修改冲突提示、重复记录提醒、付款人统计。
+- **多人共享一辆车**：车主 / 共同记录 / 只看三种角色，邀请码或邀请链接加入，记录署名、动态、并发修改冲突提示、重复记录提醒。
 - **记得快**：三填二自动算、加满自动算油量、峰谷电价自动算电费、常用地点、同上次、两步记充电、草稿恢复、离线保存联网同步。
 - **统计**：能耗趋势、花费构成与月度走势、油价电价走势、里程、用车日历与月报、年度报告。
 - **提醒**：保险、年检、保养、轮胎等，按日期和 / 或里程，哪个先到算哪个；完成后按实际日期和里程顺延。
@@ -30,7 +30,8 @@
 
 ```bash
 git clone https://github.com/fange173/voltane.git && cd voltane
-# 修改 docker-compose.yml 里的 SECRET_KEY
+# 首次安装创建私有密钥；升级时沿用原有强密钥，不覆盖已有 .env。
+test -e .env || (umask 077; set -C; printf 'SECRET_KEY=%s\n' "$(openssl rand -hex 32)" > .env)
 docker compose up -d
 ```
 
@@ -43,7 +44,7 @@ docker compose up -d
 ```bash
 python3.11 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 DATABASE_URL=sqlite:///./data/dev.db .venv/bin/python scripts/seed_demo.py   # 可选：生成演示数据
-DATABASE_URL=sqlite:///./data/dev.db .venv/bin/uvicorn app.main:app --reload --port 8136
+DATABASE_URL=sqlite:///./data/dev.db .venv/bin/uvicorn app.main:app --env-file .env --reload --port 8136
 .venv/bin/pytest -q && node scripts/smoke-modules.mjs
 ```
 
@@ -55,3 +56,9 @@ DATABASE_URL=sqlite:///./data/dev.db .venv/bin/uvicorn app.main:app --reload --p
 ## 许可
 
 MIT
+
+## 迁移与离线记录
+
+单车JSON v2可迁移记录、费用、历史汇总、提醒以及两端记录均在文件内的区间标记。区间会映射到新记录ID；如果目标记录或车辆参数改变了区间是否生效，整批拒绝，不会悄悄改变统计。记录人按目标车辆成员的用户名匹配，找不到时只保留历史署名，不新增账号或权限。仍支持v1；老文件没有的署名、标记无法补回。单车导入不替换车辆参数、成员、常用地点和整库审计，请用SQLite备份做整库恢复。
+
+首次在线登录并加载车辆后，HTTPS（或localhost）下的PWA会缓存应用外壳和本机填表所需的最少信息；不会缓存历史账本或令牌。断网冷启动可为上次账号记草稿、查看待同步记录；退出登录会移除离线入口。重新联网后按当前账号与车辆权限提交，无法提交的记录保留在本机。在「记录」或「我的 → 本机待同步记录」可编辑重试、移除或导出副本。导出的本机队列不是单车迁移文件。共享设备请及时退出；清除网站数据会清除本机草稿与队列。

@@ -32,6 +32,7 @@ from app.database import (
     PeriodSummary,
     Record,
     Reminder,
+    SegmentMark,
     User,
     Vehicle,
     VehicleMember,
@@ -43,6 +44,7 @@ from app.database import (
     set_setting,
 )
 from app.routers.auth import USERNAME_RE
+from app.services import ledger_from_session, load_ledger, segment_mark_note, users_map
 from app.services import CHARGE_LABEL, bump, iso, log_activity, record_dict, seal_legacy_segment_marks, summary_dict, vehicle_dict
 
 router = APIRouter(prefix="/api", tags=["admin"])
@@ -259,23 +261,54 @@ def _cents(x):
     return f"{x / 100:.2f}" if x is not None else ""
 
 
+def _segment_ranges(ledger):
+    return {(s.energy, s.end_id): s.start_id for group in
+            (ledger.fuel_segments, ledger.elec_segments, ledger.combined_segments) for s in group}
+
+
+def export_marks(db, v, record_ids):
+    result = []
+    marks = db.scalars(select(SegmentMark).where(SegmentMark.vehicle_id == v.id)).all()
+    if not marks:
+        return result
+    ranges = _segment_ranges(load_ledger(db, v))
+    for mark in marks:
+        if mark.end_record_id not in record_ids:
+            continue
+        try:
+            note = json.loads(mark.note)
+        except (TypeError, ValueError):
+            note = None
+        if isinstance(note, dict) and "segment_start_id" in note:
+            start, text = note["segment_start_id"], note.get("note", "")
+        else:
+            start, text = ranges.get((mark.energy, mark.end_record_id)), mark.note or ""
+        if start in record_ids:
+            result.append({"start_record_id": start, "end_record_id": mark.end_record_id,
+                           "energy": mark.energy, "tag": mark.tag, "excluded": mark.excluded, "note": text,
+                           "active": ranges.get((mark.energy, mark.end_record_id)) == start})
+    return result
+
+
 @router.get("/export")
 def export(vehicle_id: int, format: Literal["json", "csv", "expenses_csv"] = "json",
            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id)
     recs = list(db.scalars(select(Record).where(Record.vehicle_id == v.id, Record.deleted_at.is_(None))
-                           .order_by(Record.occurred_at)))
+                           .order_by(Record.occurred_at, Record.id)))
     exps = list(db.scalars(select(Expense).where(Expense.vehicle_id == v.id, Expense.deleted_at.is_(None))
-                           .order_by(Expense.occurred_at)))
+                           .order_by(Expense.occurred_at, Expense.id)))
     stamp = datetime.now().strftime("%Y%m%d")
     if format == "json":
         from app.services import expense_dict
 
+        authors = users_map(db, {a for row in (*recs, *exps) for a in (row.created_by, row.updated_by)})
         data = {
-            "app": "voltane", "version": 1, "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "app": "voltane", "version": 2, "exported_at": datetime.now().isoformat(timespec="seconds"),
             "vehicle": vehicle_dict(v),
-            "records": [record_dict(r) for r in recs],
-            "expenses": [expense_dict(e) for e in exps],
+            "records": [{**record_dict(r, authors), "occurred_at": r.occurred_at.isoformat()} for r in recs],
+            "expenses": [{**expense_dict(e, authors), "occurred_at": e.occurred_at.isoformat()} for e in exps],
+            "segment_marks": export_marks(db, v, {r.id for r in recs}),
             "summaries": [summary_dict(s) for s in db.scalars(select(PeriodSummary).where(
                 PeriodSummary.vehicle_id == v.id, PeriodSummary.deleted_at.is_(None)))],
             "reminders": [{c.name: _jsonable(getattr(r, c.name)) for c in Reminder.__table__.columns}
@@ -330,6 +363,8 @@ def _import_stamp(row) -> str:
     values = []
     for column in row.__table__.columns:
         value = getattr(row, column.name)
+        if column.name == "origin_author" and value is None:
+            continue  # 保持旧版本批次指纹可核验
         if value is not None and column.type.python_type is float:
             value = float(value)
         values.append(_jsonable(value))
@@ -341,15 +376,18 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
                       db: Session = Depends(get_db)):
     """按普通表单的校验规则整批导入。批次清单记录新行的身份与初始状态。"""
     from app.routers.expenses import ExpenseIn, ReminderBody, _apply_expense, _apply_reminder
-    from app.routers.records import RecordIn, SummaryIn, _apply_summary, _check_kind, _fill
+    from app.routers.records import MarkIn, RecordIn, SummaryIn, _apply_summary, _check_kind, _fill
 
     v, _ = require_vehicle(db, user, vehicle_id, "owner")
     try:
         data = json.loads((await file.read()).decode("utf-8-sig"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(400, "文件不是有效的 JSON") from exc
-    if not isinstance(data, dict) or data.get("app") != "voltane" or data.get("version", 1) != 1:
+    if not isinstance(data, dict) or data.get("app") != "voltane" or data.get("version", 1) not in (1, 2):
         raise HTTPException(400, "不支持的油电簿导出格式")
+    members = dict(db.execute(select(User.username, User.id).join(VehicleMember, VehicleMember.user_id == User.id)
+                              .where(VehicleMember.vehicle_id == v.id)).all())
+    record_map = {}
     batch = secrets.token_hex(12)
     groups = {key: [] for key in ("records", "expenses", "summaries", "reminders")}
     seal_legacy_segment_marks(db, v)
@@ -380,6 +418,25 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
                 else:
                     row = Reminder(vehicle_id=v.id, created_by=user.id)
                     _apply_reminder(row, ReminderBody(**fields))
+                if key in ("records", "expenses"):
+                    author = entry.get("created_by")
+                    if isinstance(author, dict):
+                        username, name = author.get("username"), author.get("name")
+                        if not isinstance(username, str) or not 0 < len(username) <= 64:
+                            raise ValueError("无效原记录人")
+                        if name is not None and (not isinstance(name, str) or len(name) > 128):
+                            raise ValueError("无效原记录人名称")
+                        row.created_by = members.get(username)
+                        row.origin_author = json.dumps({"username": username, "name": name or username}, ensure_ascii=False)
+                    elif author is None:
+                        row.created_by = None  # 旧导出没有署名，不把历史记录归给导入者
+                    else:
+                        raise ValueError("无效原记录人")
+                if key == "records" and (data.get("version") == 2 or "id" in entry):
+                    old_id = entry.get("id")
+                    if type(old_id) is not int or old_id <= 0 or old_id in record_map:
+                        raise ValueError("源记录 ID 无效或重复")
+                    record_map[old_id] = row
             except (ValueError, TypeError, HTTPException) as exc:
                 raise HTTPException(400, f"{key} 第 {i} 项无效，本批未导入") from exc
             db.add(row)
@@ -388,11 +445,40 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
         raise HTTPException(400, "文件中没有可导入的数据")
     db.flush()
     manifest = {key: [[row.id, _import_stamp(row)] for row in rows] for key, rows in groups.items()}
+    marks = data.get("segment_marks", [])
+    if not isinstance(marks, list):
+        raise HTTPException(400, "区间标记必须是列表，本批未导入")
+    ranges = _segment_ranges(ledger_from_session(db, v)) if marks else {}
+    mark_rows, seen = [], set()
+    for i, entry in enumerate(marks, 1):
+        try:
+            body = MarkIn.model_validate({**entry, "vehicle_id": v.id})
+            start, end = record_map[body.start_record_id], record_map[body.end_record_id]
+            key = (end.id, body.energy)
+            if start.id == end.id or key in seen:
+                raise ValueError("重复或无效区间")
+            active = entry.get("active", True)
+            if type(active) is not bool:
+                raise ValueError("无效标记状态")
+            if active != (ranges.get((body.energy, end.id)) == start.id):
+                raise HTTPException(409, f"第 {i} 个标记在目标账本中的区间已变化，本批未导入。"
+                                   "请核对车辆参数或导入空车辆，避免改变统计口径。")
+            seen.add(key)
+            mark = SegmentMark(vehicle_id=v.id, end_record_id=end.id, energy=body.energy,
+                               tag=body.tag, excluded=body.excluded, updated_by=user.id,
+                               note=segment_mark_note(start.id, body.note))
+            db.add(mark)
+            mark_rows.append(mark)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(400, f"区间标记第 {i} 项无效，本批未导入") from exc
+    db.flush()
+    if mark_rows:
+        manifest["segment_marks"] = [[m.end_record_id, m.energy, _import_stamp(m)] for m in mark_rows]
     set_setting(db, f"import:{v.id}:{batch}", json.dumps(manifest))
     bump(v)
     log_activity(db, v.id, user, "create", "import", None, f"导入 {sum(map(len, groups.values()))} 项")
     db.commit()
-    return {"batch": batch, **{key: len(rows) for key, rows in groups.items()}}
+    return {"batch": batch, "segment_marks": len(mark_rows), **{key: len(rows) for key, rows in groups.items()}}
 
 
 @router.delete("/import/{batch}")
@@ -405,11 +491,26 @@ def undo_import(batch: str, vehicle_id: int, user: User = Depends(get_current_us
     counts = {}
     seal_legacy_segment_marks(db, v)
     protected = 0
+    for end, energy, stamp in manifest.get("segment_marks", []):
+        mark = db.get(SegmentMark, (v.id, end, energy))
+        if mark and _import_stamp(mark) == stamp:
+            db.delete(mark)
+        else:
+            protected += 1
+    db.flush()
+    # 保留用户后来修改或添加的标记及其两端记录，避免撤销导入留下孤立区间。
+    anchors = set()
+    for mark in db.scalars(select(SegmentMark).where(SegmentMark.vehicle_id == v.id)):
+        anchors.add(mark.end_record_id)
+        try:
+            anchors.add(json.loads(mark.note)["segment_start_id"])
+        except (KeyError, TypeError, ValueError):
+            pass
     for key, model in (("records", Record), ("expenses", Expense), ("summaries", PeriodSummary), ("reminders", Reminder)):
         counts[key] = 0
         for rid, stamp in manifest[key]:
             row = db.get(model, rid)
-            if not row or row.vehicle_id != v.id or _import_stamp(row) != stamp:
+            if not row or row.vehicle_id != v.id or (key == "records" and rid in anchors) or _import_stamp(row) != stamp:
                 protected += 1
                 continue
             db.delete(row)

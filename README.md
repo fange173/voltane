@@ -18,10 +18,17 @@
 
 ```bash
 git clone https://github.com/fange173/voltane.git && cd voltane
-# set SECRET_KEY in docker-compose.yml
+# First install only. Keep your existing strong key when upgrading.
+test -e .env || (umask 077; set -C; printf 'SECRET_KEY=%s\n' "$(openssl rand -hex 32)" > .env)
 docker compose up -d
 ```
 
 Open `http://<host>:8086` and sign in with `admin / admin123`, then change the password.
 
 Stack: FastAPI + SQLite, zero-build ES-module frontend, Docker image `fange173/voltane` (amd64/arm64). License: MIT.
+
+## Transfers and offline entries
+
+Vehicle JSON v2 preserves entries, expenses, summaries, reminders, author names and marks whose two segment endpoints are included. Import remaps IDs, rejects the entire batch if the target ledger changes which marks take effect, and matches authors only to members of the destination vehicle by username. Unmatched names remain historical attributions, not accounts or permissions. Version 1 is still accepted. A single-vehicle export is not an instance backup: use SQLite snapshots for vehicle settings, membership, places and audit history.
+
+After an online session loads vehicles and the PWA shell is installed (HTTPS or localhost), a cold offline launch can capture entries for the last local account. History and tokens are not cached. Reconnection verifies the server session and vehicle permissions; rejected entries stay on the device. Use the local outbox on Records or Me to edit/retry, discard, or export a copy. Signing out clears the offline entry point; clearing site data removes local drafts. Outbox copies are separate from vehicle transfer JSON.

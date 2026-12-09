@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.database import User, get_db, hash_password, utcnow, verify_password
 
-SECRET_KEY = os.getenv("SECRET_KEY", "voltane-dev-secret-change-me")
+SECRET_KEY = os.getenv("SECRET_KEY", "")
 # 只有部署在反向代理之后才信任 X-Forwarded-For，直连时忽略以防伪造绕过限流
 TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes")
 # HTTPS 反代部署时设为 true，会话 Cookie 只走加密信道
@@ -37,10 +37,9 @@ _failures: dict[str, list[float]] = defaultdict(list)
 _locked_until: dict[str, float] = {}
 
 
-def warn_if_weak_secret() -> None:
-    weak = {"voltane-dev-secret-change-me", "change-me-to-a-long-random-secret", ""}
-    if SECRET_KEY in weak or len(SECRET_KEY) < 24:
-        print("[Voltane] 警告: SECRET_KEY 过于简单或仍为默认值，请在 docker-compose.yml 中设置随机长密钥。")
+def validate_signing_key() -> None:
+    if len(SECRET_KEY.strip()) < 32 or "change-me" in SECRET_KEY.lower():
+        raise RuntimeError("Set SECRET_KEY to a persistent random value of at least 32 characters.")
 
 
 def create_token(user: User, remember: bool = False) -> tuple[str, int]:
@@ -152,6 +151,9 @@ def get_current_user(
         raise HTTPException(401, "用户不存在或已禁用")
     if cv != int(user.credentials_version or 0):
         raise HTTPException(401, "登录已失效，请重新登录")
+    expected = request.headers.get("X-Voltane-Account")
+    if expected is not None and expected != str(user.id):
+        raise HTTPException(409, {"code": "account_changed", "message": "登录账号已切换，本次操作未提交"})
     return user
 
 

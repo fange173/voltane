@@ -11,7 +11,7 @@ services:
       - ./data:/app/data
     environment:
       # 必改：32 位以上随机字符串
-      - SECRET_KEY=change-me-to-a-long-random-secret
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY in the project .env before starting}
       - DATABASE_URL=sqlite:////app/data/voltane.db
       - TZ=Asia/Shanghai
       - LOGIN_MAX_FAILURES=8

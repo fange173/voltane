@@ -3,9 +3,9 @@ import { homePage } from "./home.js";
 import { startOutbox } from "./outbox.js";
 import { fallback, navigate, onBeforeRender, render, route, startRouter } from "./router.js";
 import { buildShell, refreshChrome, setNav } from "./shell.js";
-import { applyTheme, loadVehicles, setVehicle, state } from "./state.js";
+import { applyTheme, forgetOffline, lastOffline, loadVehicles, setVehicle, state } from "./state.js";
 import { toast } from "./ui.js";
-import { api, setUnauthorizedHandler, store } from "./util.js";
+import { api, restrictToLocal, setUnauthorizedHandler, store } from "./util.js";
 
 const lazy = (loader, pick) => async (ctx) => {
   const mod = await loader();
@@ -43,6 +43,8 @@ onBeforeRender((r) => {
 });
 
 async function enter(user, { joined = false, vehicles = null } = {}) {
+  const previous = lastOffline();
+  if (user.must_change_password || (previous && (previous.user.id !== user.id || previous.user.username !== user.username))) forgetOffline();
   state.user = user;
   applyTheme();
   await loadVehicles(vehicles);
@@ -67,20 +69,33 @@ async function enter(user, { joined = false, vehicles = null } = {}) {
 async function bootstrap() {
   applyTheme(store.get("theme-cache", "auto"));
   setUnauthorizedHandler(() => {
+    forgetOffline();
     if (state.user) location.reload();
   });
-  const vehiclesPromise = api("/api/vehicles").catch(() => null);
   try {
     const user = await api("/api/auth/me");
     store.set("theme-cache", user.settings?.theme || "auto");
-    const vehicles = await vehiclesPromise;
-    await enter(user, { vehicles });
-  } catch {
+    await enter(user);
+  } catch (error) {
+    const ctx = lastOffline();
+    if ([0, 502, 503, 504].includes(error.status) && ctx && (!state.user || state.user.id === ctx.user.id)) {
+      state.offlineOnly = true;
+      restrictToLocal();
+      const { offlinePage } = await import("./local-entries.js");
+      offlinePage(ctx);
+      return;
+    }
     const m = location.pathname.match(/^\/join\/([A-Za-z0-9]+)$/);
     const { loginPage } = await import("./auth.js");
     loginPage((user, opts) => enter(user, opts), { code: m ? m[1].toUpperCase() : null });
   }
 }
+
+window.addEventListener("storage", (e) => {
+  if (!state.user || (e.key !== null && e.key !== "vt:offline-context-v1")) return;
+  const owner = lastOffline()?.user;
+  if (owner?.id !== state.user.id || owner?.username !== state.user.username) location.reload();
+});
 
 bootstrap();
 

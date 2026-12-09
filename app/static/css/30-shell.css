@@ -464,3 +464,7 @@
 .auth-brand p {
   color: var(--fg-muted);
 }
+
+.local-page { max-width: 680px; margin: 0 auto; padding: max(24px, env(safe-area-inset-top)) 16px 48px; }
+.local-page header .badge { align-self: flex-start; }
+.local-note { overflow-wrap: anywhere; white-space: pre-wrap; }

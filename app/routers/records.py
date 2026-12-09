@@ -480,7 +480,7 @@ def _attach_users(db: Session, items: list) -> None:
             owners[("expense", eid)] = cb
     umap = users_map(db, list(owners.values()))
     for it in items:
-        it["created_by"] = umap.get(owners.get((it["type"], it["id"])))
+        it["created_by"] = umap.get(owners.get((it["type"], it["id"]))) or it.get("created_by")
 
 
 def _badges(led) -> dict:

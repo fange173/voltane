@@ -191,6 +191,14 @@ RECORD_FIELDS = [
 ]
 
 
+def historical_author(row, umap: dict):
+    current = umap.get(row.created_by)
+    if current or not row.origin_author:
+        return current
+    original = json.loads(row.origin_author)
+    return {"id": None, **original, "historical": True}
+
+
 def record_dict(r: Record, umap: Optional[dict] = None) -> dict:
     d = {f: getattr(r, f) for f in RECORD_FIELDS}
     d["occurred_at"] = iso(r.occurred_at)
@@ -199,7 +207,7 @@ def record_dict(r: Record, umap: Optional[dict] = None) -> dict:
     d["created_at"] = iso(r.created_at)
     d["updated_at"] = iso(r.updated_at)
     umap = umap or {}
-    d["created_by"] = umap.get(r.created_by)
+    d["created_by"] = historical_author(r, umap)
     d["updated_by"] = umap.get(r.updated_by)
     return d
 
@@ -220,7 +228,7 @@ def expense_dict(e: Expense, umap: Optional[dict] = None) -> dict:
     except ValueError:
         d["sub_items"] = []
     umap = umap or {}
-    d["created_by"] = umap.get(e.created_by)
+    d["created_by"] = historical_author(e, umap)
     d["deleted_at"] = iso(e.deleted_at)
     return d
 
