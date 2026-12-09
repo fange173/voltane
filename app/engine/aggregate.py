@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from app.engine.ledger import COMBINED_SOC_ERR_PCT, EST_QTY_ERR, MAX_REL_ERR, Ledger, is_energy_rec, point_added
+from app.engine.ledger import COMBINED_SOC_ERR_PCT, EST_QTY_ERR, MAX_REL_ERR, Ledger, addition_error, interval_issue, is_energy_rec, metered_full_cycle, point_added, stock_delta
+from app.engine.statements import allocation, complement
 from app.engine.types import Segment, worse
 
 # 粗略口径至少需要的里程
@@ -40,8 +41,26 @@ def _d(x) -> date:
 def odo_observations(led: Ledger, expenses: list[Exp]) -> list[tuple]:
     obs = [(p.ts, p.odo) for p in led.points if not p.odo_estimated]
     obs += [(e.ts, e.odo) for e in expenses if e.odo is not None]
+    return sorted(obs)
+
+
+def period_observations(led: Ledger, expenses: list[Exp], initial_odo=None) -> tuple:
+    """汇总里程只参与周期报表，不伪装成表单、提醒或能耗段中的实测记录。"""
+    obs = odo_observations(led, expenses)
+    openings = set()
+    for sm in sorted(led.summaries, key=lambda s: ((s.end - s.start).days, -s.id)):
+        if (sm.start_odo is None or sm.end_odo is None or sm.end_odo < sm.start_odo
+                or sm.end < sm.start or sm.end == date.max):
+            continue
+        pair = [(datetime.combine(sm.start, datetime.min.time()), sm.start_odo),
+                (datetime.combine(sm.end + timedelta(days=1), datetime.min.time()), sm.end_odo)]
+        if all(not any((t <= ts and value > val) or (t >= ts and value < val)
+                       for t, value in obs) for ts, val in pair):
+            openings.add(pair[0])
+            obs.extend(point for point in pair if point not in obs)
     obs.sort()
-    return obs
+    # 已有独立的期初表读数，不能把提车至期初的里程也灌进本期。
+    return obs, None if obs and obs[0] in openings else initial_odo
 
 
 def _odo_at(obs: list[tuple], t: datetime, initial_odo: Optional[float]) -> float:
@@ -137,14 +156,26 @@ def _fracs(s: Segment, d0: Optional[date], d1: Optional[date], mono: Optional[li
 
 
 def _pack(amount, distance, quality, err) -> dict:
-    per100 = amount / distance * 100 if distance >= 1 else None
+    resolved = amount >= -0.0005
+    per100 = max(amount, 0) / distance * 100 if distance >= 1 and resolved else None
     return {
-        "amount": round(amount, 2),
+        "amount": round(max(0, amount), 2) if resolved else None,
+        "net_amount": round(amount, 2),  # 含对账差的有符号余额，不把负数当耗能率
         "distance": round(distance, 1),
         "per100": round(per100, 2) if per100 is not None else None,
-        "quality": quality,
+        "quality": quality if resolved else "D",
         "err100": round(err / distance * 100, 2) if (err and distance >= 1) else None,
     }
+
+
+def _joins(segs, d0=None, d1=None):
+    """只合并真正共享补能时点的有效段；补差归该次交易的日期。"""
+    starts = {s.start_id: s for s in segs if s.valid}
+    for left in segs:
+        right = starts.get(left.end_id)
+        day = left.end_ts.date()
+        if left.valid and right is not None and (not d0 or d0 <= day) and (not d1 or day <= d1):
+            yield left, right
 
 
 def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[date] = None,
@@ -155,6 +186,7 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
     idle = [0.0, 0.0, "A", 0.0, 0]
     allv = [0.0, 0.0, "A", 0.0, 0]
     idle_days = measured_idle = estimated_idle = 0.0
+    unresolved_idle = 0
     mono = _mono(obs) if obs else None
 
     def add(t, amount, dist, quality, err):
@@ -171,6 +203,7 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
         if f_km <= 0 and f_t <= 0:
             continue
         if s.kind == "idle":
+            unresolved_idle += s.idle_capped
             part = s.drive_part or 0.0
             f_drive = f_km if s.distance >= 1 else f_t
             add(allv, part * f_drive + s.idle_amount * f_t, s.distance * f_drive, s.quality, (s.err or 0) * f_t)
@@ -185,12 +218,29 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
             continue
         if f_km <= 0:
             continue
-        add(allv, s.amount * f_km, s.distance * f_km, s.quality, (s.err or 0) * f_km)
+        share = s.amount * f_km
+        quality = worse(s.quality, "B") if 0 < f_km < 1 else s.quality
+        if s.subsegments:
+            share, estimated = _located_energy(s, s.amount, f_km, d0, d1, mono,
+                                              {part.end_id: part for part in s.subsegments})
+            quality = worse(s.quality, "B") if estimated else s.quality
+        add(allv, share, s.distance * f_km, quality, (s.err or 0) * f_km)
         if not s.excluded:
-            add(drive, s.amount * f_km, s.distance * f_km, s.quality, (s.err or 0) * f_km)
+            add(drive, share, s.distance * f_km, quality, (s.err or 0) * f_km)
+    # 只在两侧均实际覆盖时结算一次边界差；不可将充电桩与 SOC 的差额冒充哨兵损耗。
+    reconciliation = {"drive": 0.0, "overall": 0.0}
+    for left, right in _joins(segs, d0, d1):
+        if not left.end_adjustment:
+            continue
+        reconciliation["overall"] += left.end_adjustment
+        if not left.excluded and not right.excluded and left.kind != "idle" and right.kind != "idle":
+            reconciliation["drive"] += left.end_adjustment
     out = {}
     for name, t in (("drive", drive), ("overall", allv)):
-        out[name] = _pack(t[0], t[1], t[2], t[3]) if t[4] else None
+        t[0] += reconciliation[name]
+        out[name] = _pack(t[0], t[1], t[2], t[3]) if t[4] or reconciliation[name] else None
+        if out[name] is not None:
+            out[name]["reconciliation"] = round(reconciliation[name], 3)
     out["idle"] = (
         {
             "amount": round(idle[0], 2),
@@ -198,7 +248,8 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
             "per_day": round(measured_idle / idle_days, 2) if idle_days > 0 else None,
             "measured_amount": round(measured_idle, 2),
             "estimated_amount": round(estimated_idle, 2),
-            "share": round(idle[0] / allv[0], 3) if allv[0] > 0 else None,
+            "unresolved_count": unresolved_idle,
+            "share": round(idle[0] / allv[0], 3) if allv[0] > 0 and not unresolved_idle else None,
             "count": idle[4],
         }
         if idle[4]
@@ -207,23 +258,50 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
     return out
 
 
-def _combined_electricity(s, f_km, d0, d1, mono, idle_by_end):
-    """完整落在综合段内的静置电量按其自身时段分摊，剩余电量按综合段里程分摊。"""
-    total = s.elec_kwh
-    if not idle_by_end or mono is None or not s.record_ids:
-        return total * f_km
+def _located_energy(s, total, f_km, d0, d1, mono, by_end):
+    """已闭合子段各自归期；只在剩余未覆盖里程（或时间）上分配余量。"""
+    if d0 is None and d1 is None:
+        return total, False
+    if not by_end or mono is None or not s.record_ids:
+        return total * f_km, 0 < f_km < 1
     ids = set(s.record_ids)
-    idle_total = idle_in_period = 0.0
+    known = inside = used_km = period_km = used_days = period_days = 0.0
+    prev = None
+    estimated = False
     for end_id in s.record_ids[1:]:
-        idle = idle_by_end.get(end_id)
-        if idle is None or idle.start_id not in ids:
+        child = by_end.get(end_id)
+        if child is None or child.start_id not in ids:
             continue
-        idle_total += idle.idle_amount
-        idle_in_period += idle.idle_amount * _fracs(idle, d0, d1, mono)[1]
-    # 综合段可能仅凭期间充电量估算；不可将更多的静置量从它扣除。
-    if idle_total > total:
-        return total * f_km
-    return (total - idle_total) * f_km + idle_in_period
+        fk, ft = _fracs(child, d0, d1, mono)
+        if prev and prev.end_id == child.start_id:
+            known += prev.end_adjustment
+            day = prev.end_ts.date()
+            if (d0 is None or day >= d0) and (d1 is None or day <= d1):
+                inside += prev.end_adjustment
+        prev = child
+        known += child.amount
+        inside += ((child.drive_part or 0) * fk + child.idle_amount * ft
+                   if child.kind == "idle" else child.amount * fk)
+        estimated |= 0 < ft < 1 and child.amount != 0
+        used_km += child.distance
+        period_km += child.distance * fk
+        used_days += child.days
+        period_days += child.days * ft
+    rest = total - known
+    if known > total + 0.005:
+        # 例如综合段只按购电估算，子段可能比它大；不能分配负的剩余耗电。
+        return total * f_km, True
+    if abs(rest) < 0.005 and known > 0:
+        return inside * total / known, estimated
+    remaining_km = s.distance - used_km
+    if remaining_km > 0.05:
+        share = (s.distance * f_km - period_km) / remaining_km
+    elif s.days - used_days > 1e-8:
+        ft = _fracs(s, d0, d1, mono)[1]
+        share = (s.days * ft - period_days) / (s.days - used_days)
+    else:
+        share = f_km
+    return inside + rest * min(1, max(share, 0)), estimated or (rest != 0 and 0 < share < 1)
 
 
 def combined_totals(segs: list[Segment], d0=None, d1=None, kwh_per_l: float = 8.9,
@@ -234,40 +312,69 @@ def combined_totals(segs: list[Segment], d0=None, d1=None, kwh_per_l: float = 8.
     quality = "A"
     n = 0
     mono = _mono(obs) if obs else None
-    idle_by_end = {s.end_id: s for s in elec_segments or () if s.valid and s.kind == "idle" and s.idle_amount > 0}
+    by_end = {part.end_id: part for el in elec_segments or () if el.valid
+              for part in (el.subsegments if el.subsegments and el.kind != "idle" else [el])}
     for s in segs:
         if s.status != "ok" or s.elec_kwh is None or s.excluded:
             continue
         f, f_time = _fracs(s, d0, d1, mono)
         if f_time <= 0:
             continue
-        kwh = _combined_electricity(s, f, d0, d1, mono, idle_by_end)
-        if f <= 0 and kwh <= 0:
+        kwh, allocated_estimate = _located_energy(s, s.elec_kwh, f, d0, d1, mono, by_end)
+        if f <= 0 and abs(kwh) < 1e-9:
             continue
         fuel += s.amount * f
         elec += kwh
         dist += s.distance * f
-        quality = worse(quality, s.quality)
+        quality = worse(quality, worse(s.quality, "B") if allocated_estimate else s.quality)
         if s.cost_cents is None:
             cost_ok = False
         else:
-            cost += s.cost_cents * f
-            if s.elec_cost_cents is not None and s.elec_kwh > 0:
-                cost += s.elec_cost_cents * (kwh / s.elec_kwh - f)
+            # 对每段的累计分取差，任何分月切法相加都等于整段金额。
+            def cumulative_cost(km_fraction, electricity):
+                raw = s.cost_cents * km_fraction
+                if s.elec_cost_cents is not None and s.elec_kwh > 0:
+                    raw += s.elec_cost_cents * (electricity / s.elec_kwh - km_fraction)
+                return raw
+
+            before = 0.0
+            if d0 and d0 > s.start_ts.date():
+                last = d0 - timedelta(days=1)
+                prev_f, _ = _fracs(s, None, last, mono)
+                prev_kwh, _ = _located_energy(s, s.elec_kwh, prev_f, None, last, mono, by_end)
+                before = cumulative_cost(prev_f, prev_kwh)
+            cost += round(round(before + cumulative_cost(f, kwh), 8)) - round(round(before, 8))
         n += 1
-    if not n:
+    fuel_adj = electric_adj = 0.0
+    for left, right in _joins(segs, d0, d1):
+        if left.excluded or right.excluded or not (left.end_adjustment or left.elec_end_adjustment):
+            continue
+        fuel_adj += left.end_adjustment
+        electric_adj += left.elec_end_adjustment
+        if left.end_adjustment_cents is None:
+            cost_ok = False
+        else:
+            cost += left.end_adjustment_cents
+    if not (n or fuel_adj or electric_adj):
         return None
+    fuel += fuel_adj
+    elec += electric_adj
+    resolved = elec >= -0.0005 and fuel >= -0.0005
+    cost_ok = cost_ok and resolved and cost >= 0
     return {
-        "fuel_l": round(fuel, 2),
-        "elec_kwh": round(elec, 2),
-        "fuel_per100": round(fuel / dist * 100, 2) if dist >= 1 else None,
-        "elec_per100": round(elec / dist * 100, 2) if dist >= 1 else None,
-        "equiv_per100": round((fuel + elec / kwh_per_l) / dist * 100, 2) if dist >= 1 else None,
-        "elec_share": round(elec / (elec + fuel * kwh_per_l), 3) if (elec + fuel) > 0 else None,
+        "fuel_l": round(max(0, fuel), 2) if fuel >= -0.0005 else None,
+        "fuel_reconciliation_l": round(fuel_adj, 3),
+        "elec_reconciliation_kwh": round(electric_adj, 3),
+        "elec_net_kwh": round(elec, 2),
+        "elec_kwh": round(max(0, elec), 2) if resolved else None,
+        "fuel_per100": round(max(0, fuel) / dist * 100, 2) if fuel >= -0.0005 and dist >= 1 else None,
+        "elec_per100": round(max(0, elec) / dist * 100, 2) if resolved and dist >= 1 else None,
+        "equiv_per100": round((fuel + max(0, elec) / kwh_per_l) / dist * 100, 2) if resolved and dist >= 1 else None,
+        "elec_share": round(elec / (elec + fuel * kwh_per_l), 3) if resolved and (elec + fuel) > 0 else None,
         "cost_cents": round(cost) if cost_ok else None,
         "cost_per_km": round(cost / 100 / dist, 3) if cost_ok and dist >= 1 else None,
         "distance": round(dist, 1),
-        "quality": quality,
+        "quality": quality if resolved else "D",
         "count": n,
     }
 
@@ -287,10 +394,11 @@ def segment_dict(s: Segment, kwh_per_l: float = 8.9) -> dict:
         "err": s.err,
         "per100": round(s.per100, 2) if s.per100 is not None else None,
         "err100": round(s.err / s.distance * 100, 2) if (s.err and s.distance >= 1) else None,
-        "per_day": round(s.idle_amount / s.days, 2) if (s.kind == "idle" and s.distance < 1 and s.amount is not None and s.days > 0) else None,
+        "per_day": round(s.idle_amount / s.days, 2) if (s.valid and s.kind == "idle" and s.distance < 1 and s.days > 0) else None,
         "anchor": s.anchor,
         "idle_amount": round(s.idle_amount, 2) if (s.kind == "idle" and s.amount is not None) else None,
         "drive_part": round(s.drive_part, 2) if s.drive_part is not None else None,
+        "idle_capped": s.idle_capped,
         "drive_base100": round(s.drive_base100, 2) if s.drive_base100 is not None else None,
         "quality": s.quality,
         "status": s.status,
@@ -307,7 +415,7 @@ def segment_dict(s: Segment, kwh_per_l: float = 8.9) -> dict:
         d["elec_kwh"] = s.elec_kwh
         d["elec_err"] = s.elec_err
         d["elec_quality"] = s.elec_quality
-        d["elec_per100"] = round(s.elec_kwh / dist * 100, 2) if (s.elec_kwh is not None and dist >= 1) else None
+        d["elec_per100"] = round(s.elec_kwh / dist * 100, 2) if (s.valid and s.elec_kwh is not None and dist >= 1) else None
         d["equiv_per100"] = None
         d["elec_share"] = None
         if s.status == "ok" and s.amount is not None and s.elec_kwh is not None and dist >= 1:
@@ -326,68 +434,122 @@ def rough(led: Ledger, energy: str, start_idx: int, end_idx: Optional[int] = Non
     real = [i for i, p in enumerate(pts) if not p.odo_estimated]
     if end_idx is None:
         # 优先取最后一个知道存量的时点作为终点，误差更小
-        known = [i for i in real if i > start_idx and pts[i].levels(energy)[0] is not None]
+        known = [i for i in real if i > start_idx and stock_delta(pts[start_idx], pts[i], energy) is not None]
         end_idx = known[-1] if known else (real[-1] if real else None)
     if end_idx is None or end_idx <= start_idx:
         return None
     a, b = pts[start_idx], pts[end_idx]
+    issue = interval_issue(pts, start_idx, end_idx, energy)
+    if issue == "odo_conflict":
+        return None
+    key = "fuel_l" if energy == "fuel" else "elec_kwh"
+    first_day = a.ts.date() + timedelta(days=a.ts.time() != datetime.min.time())
+    last_day = b.ts.date() - timedelta(days=b.ts.time() != datetime.max.time())
+    # 只有完全位于端点之间、数量明确且不矛盾的日历总账才能解释缺口；
+    # 外层账单的比例分摊和仅由金额推算的量都不是漏记已补齐的证据。
+    settled_bills = [sm for sm in led.summaries if sm.mode == "total"
+                     and first_day <= sm.start <= sm.end <= last_day and getattr(sm, key) is not None
+                     and key in led.summary_diffs[sm.id]["_covers"]
+                     and not any(w.startswith(energy) for w in led.summary_diffs[sm.id]["warnings"])]
+    settled = [(sm.start, sm.end) for sm in settled_bills]
+    reconciled = False
+    if issue == "missed":
+        prev_ts = a.ts
+        for pt in pts[start_idx + 1:end_idx + 1]:
+            if not is_energy_rec(pt.rec, energy):
+                continue
+            if pt.rec.missed_before:
+                end_day = pt.ts.date() - timedelta(days=pt.ts.time() == datetime.min.time())
+                if end_day < prev_ts.date() or complement(prev_ts.date(), end_day, settled):
+                    return None
+                surplus = sum(allocation(led.summary_diffs[sm.id], key, prev_ts.date(), end_day,
+                                         inventory=True) for sm in settled_bills)
+                if surplus <= 0:
+                    return None  # 总账只确认了已记数量，不能反证明确漏记的补能为零。
+                reconciled = True
+            prev_ts = pt.ts
     distance = b.odo - a.odo
     if distance < 1:
         return None
     la = a.levels(energy)[1]
     lb = b.levels(energy)[0]
-    stocks_known = la is not None and lb is not None and la.stock_reference == lb.stock_reference
+    delta = stock_delta(a, b, energy)
+    stocks_known = delta is not None
     added = sum_err = 0.0
+    metered = modeled = statement_delta = 0.0
     has_quantity = False
     # 库存平衡止于终点补能前；只按补能量粗估时则含终点这一次。
     for p in pts[start_idx + 1:end_idx if stocks_known else end_idx + 1]:
         if not is_energy_rec(p.rec, energy):
             continue
         qty = point_added(p, energy)
+        if qty is None and any(lo <= p.ts.date() <= hi for lo, hi in settled):
+            reconciled = True
+            continue  # 发票的补差包含这笔；不能再按明细计算
         if qty is None or qty < 0:
             return None
-        before, after = p.levels(energy)
-        if before is not None and after is not None:
-            sum_err += before.err + after.err
+        entry_err, inferred = addition_error(p, energy)
+        sum_err += entry_err
+        if inferred:
+            modeled += qty
+        else:
+            metered += qty
         added += qty
         has_quantity = True
-    key = "fuel_l" if energy == "fuel" else "elec_kwh"
     d0, d1 = a.ts.date(), b.ts.date()
     for s in led.summaries:
         if d0 <= s.end and s.start <= d1:
             d = led.summary_diffs.get(s.id, {})
             if d.get(key) is None:
                 continue
-            q = _alloc(d[key], s.start, s.end, d0, d1)
+            q = allocation(d, key, d0, d1, inventory=True)
             added += q
+            statement_delta += q
             has_quantity = True
             if d.get(energy + "_estimated"):
-                sum_err += q * EST_QTY_ERR
+                sum_err += abs(q) * EST_QTY_ERR
     if stocks_known:
-        amount = la.value - lb.value + added
-        err = la.err + lb.err + sum_err
+        full_cycle = metered_full_cycle(a, b, energy) or (
+            energy == "fuel" and a.rec.fuel_full and b.rec.fuel_full and b.rec.fuel_l is not None
+            and "fuel_l" not in b.rec.estimated_fields)
+        if full_cycle:
+            # 满到满展示为“期间含终点的小票 + 零库存修正”，而不是把终点小票称为库存。
+            metered += delta
+            added += delta
+            delta = 0.0
+        amount = delta + added
+        err = sum_err if full_cycle else la.err + lb.err + sum_err
     elif has_quantity:
         amount = added
         err = None
     else:
         return None
-    if amount < 0:
+    if amount < 0 and (not err or -amount > err):
         return None
-    below_resolution = energy == "fuel" and amount == 0 and bool(err)
+    below_resolution = bool(stocks_known and err and amount <= err + 1e-9)
+    range_only = bool(below_resolution or (stocks_known and err and err > amount * MAX_REL_ERR + 1e-9))
     return {
         "amount": round(amount, 2),
         "distance": round(distance, 1),
-        "per100": None if below_resolution else round(amount / distance * 100, 2),
+        "per100": None if range_only else round(amount / distance * 100, 2),
+        "range_only": range_only,
         "below_resolution": below_resolution,
         "stocks_known": stocks_known,
+        "statement_reconciled": reconciled,
+        "added": round(added, 2),
+        "metered_added": round(metered, 3),
+        "modeled_added": round(modeled, 3),
+        "statement_adjustment": round(statement_delta, 3),
+        "stock_delta": round(delta, 2) if stocks_known else None,
         "err100": round(err / distance * 100, 2) if err else None,
         "low100": round(max(amount - err, 0) / distance * 100, 2) if err else None,
-        "high100": round((amount + err) / distance * 100, 2) if err else None,
+        "high100": round(max(amount + err, 0) / distance * 100, 2) if err else None,
         "quality": "C",
         "from_ts": a.ts.isoformat(timespec="minutes"),
         "to_ts": b.ts.isoformat(timespec="minutes"),
         "start_id": a.id,
         "end_id": b.id,
+        "end_odo": b.odo,
     }
 
 
@@ -419,6 +581,17 @@ def _crosses_excluded(led: Ledger, energy: str, start_id: int, end_id: int) -> b
     return any(s.excluded and indices[s.start_id] < end and indices[s.end_id] > start for s in segs)
 
 
+def ledger_fuel_range(led: Ledger) -> Optional[dict]:
+    """正式建账区间不足以报告单值时给出范围；不恢复已手动排除的段。"""
+    li = ledger_start_index(led)
+    if li is None:
+        return None
+    r = rough(led, "fuel", li)
+    if r and r["range_only"] and not _crosses_excluded(led, "fuel", r["start_id"], r["end_id"]):
+        return r
+    return None
+
+
 def rough_best(led: Ledger, energy: str, *, respect_exclusions: bool = False) -> Optional[dict]:
     """在「记账期」和「提车至今」两个口径里取相对误差更小的；误差未知按 30% 计，同分取里程长的。"""
     li, di = ledger_start_index(led), delivery_index(led)
@@ -447,15 +620,21 @@ def rough_best(led: Ledger, energy: str, *, respect_exclusions: bool = False) ->
 # ---------- 首页「最近能耗」回退 ----------
 
 
-def _hint_code(led: Ledger, energy: str) -> str:
+def _hint_code(led: Ledger, energy: str, *, has_estimate: bool = False) -> str:
     recs = [p.rec for p in led.points]
     if not recs:
         return "need_start"
+    segs = led.fuel_segments if energy == "fuel" else led.elec_segments
+    if not has_estimate and segs and segs[-1].status in ("missed", "net_gain", "odo_conflict"):
+        return segs[-1].status
+    if not has_estimate and energy == "elec" and segs and segs[-1].status == "uncertain":
+        return "below_soc_resolution"
     if energy == "fuel":
-        for idx in {ledger_start_index(led), delivery_index(led)} - {None}:
-            candidate = rough(led, energy, idx)
-            if candidate and candidate["below_resolution"]:
-                return "below_gauge_resolution"
+        if not has_estimate:
+            for idx in {ledger_start_index(led), delivery_index(led)} - {None}:
+                candidate = rough(led, energy, idx)
+                if candidate and candidate["range_only"]:
+                    return "below_gauge_resolution" if candidate["below_resolution"] else "gauge_range_only"
         if not any(r.kind == "fuel" and r.fuel_full for r in recs):
             return "need_full"
         return "need_second_full"
@@ -471,7 +650,9 @@ def latest_energy(led: Ledger, energy: str) -> dict:
     a_segs = [s for s in usable if s.quality == "A"]
     if a_segs:
         take = a_segs[-3:] if energy == "elec" else a_segs[-1:]
-        amount = sum(s.amount for s in take)
+        amount = sum(s.amount for s in take) + sum(a.end_adjustment for a, _ in _joins(take))
+        if amount < -0.0005:
+            return {"quality": "D", "per100": None, "hint": "balance_conflict"}
         dist = sum(s.distance for s in take)
         return {
             "quality": "A",
@@ -495,7 +676,7 @@ def latest_energy(led: Ledger, energy: str) -> dict:
         }
     r = rough_best(led, energy, respect_exclusions=True)
     if r:
-        return {**r, "hint": _hint_code(led, energy)}
+        return {**r, "hint": "statement_reconciled" if r["statement_reconciled"] else _hint_code(led, energy, has_estimate=True)}
     return {"quality": "D", "per100": None, "hint": _hint_code(led, energy)}
 
 
@@ -515,11 +696,14 @@ def latest_pair(led: Ledger) -> Optional[dict]:
         return None
     idx = led.point_index()
     e = rough(led, "elec", idx[f["start_id"]], idx[f["end_id"]])
-    if not e or _crosses_excluded(led, "elec", f["start_id"], f["end_id"]):
+    if not e or e["per100"] is None or _crosses_excluded(led, "elec", f["start_id"], f["end_id"]):
         return None
     err100 = e["err100"]
-    if not e["stocks_known"] and led.calib.k:
-        err100 = COMBINED_SOC_ERR_PCT * led.calib.k / e["distance"] * 100
+    if not e["stocks_known"]:
+        k = led.points[idx[f["end_id"]]].k
+        if not k:
+            return None
+        err100 = COMBINED_SOC_ERR_PCT * k / e["distance"] * 100
     if err100 is not None and err100 > e["per100"] * MAX_REL_ERR:
         return None
     tot = e["amount"] + f["amount"] * kwh
@@ -529,6 +713,7 @@ def latest_pair(led: Ledger) -> Optional[dict]:
         "end_id": f["end_id"],
         "start_ts": f["from_ts"],
         "end_ts": f["to_ts"],
+        "end_odo": f["end_odo"],
         "distance": f["distance"],
         "amount": f["amount"],
         "per100": f["per100"],
@@ -549,14 +734,18 @@ def _cost_per_km(segs: list[Segment]) -> Optional[float]:
     if any(s.cost_cents is None for s in segs):
         return None
     dist = sum(s.distance for s in segs)
-    return round(sum(s.cost_cents for s in segs) / 100 / dist, 3) if dist >= 1 else None
+    corrections = [a.end_adjustment_cents for a, _ in _joins(segs)]
+    if None in corrections or dist < 1:
+        return None
+    cents = sum(s.cost_cents for s in segs) + sum(corrections)
+    return round(cents / 100 / dist, 3) if cents >= 0 else None
 
 
 def since_last_full(led: Ledger) -> Optional[dict]:
     """距离上一次加满已行驶的里程（「累计中」提示）。"""
     real = [p for p in led.points if not p.odo_estimated]
     fulls = [p for p in real if p.rec.kind == "fuel" and p.rec.fuel_full]
-    if not fulls or not real:
+    if not fulls or not real or real[-1].odo_conflict or fulls[-1].odo_conflict:
         return None
     return {"km": round(real[-1].odo - fulls[-1].odo, 1), "ts": fulls[-1].ts.isoformat(timespec="minutes")}
 
@@ -573,15 +762,6 @@ def _alloc(total, s_start: date, s_end: date, d0: date, d1: date) -> float:
     if hi < lo or days <= 0:
         return 0.0
     return total * ((hi - lo).days + 1) / days
-
-
-def _alloc_cents(total, s_start: date, s_end: date, d0: date, d1: date) -> int:
-    """用汇总起点的累计分差分配整数金额，任意切分都守恒。"""
-    lo, hi = max(s_start, d0), min(s_end, d1)
-    if not total or hi < lo:
-        return 0
-    days = (s_end - s_start).days + 1
-    return total * ((hi - s_start).days + 1) // days - total * (lo - s_start).days // days
 
 
 def amortized_cents(e: Exp, d0: date, d1: date) -> float:
@@ -603,19 +783,31 @@ def cash_and_qty(led: Ledger, expenses: list[Exp], d0: date, d1: date) -> dict:
     charge_type_missing = False
     sum_fuel_c = sum_elec_c = 0
     sum_fuel_l = sum_elec_kwh = 0.0
+
+    coverage = {}
+    for statement in led.summaries:
+        for key in led.summary_diffs[statement.id]["_covers"]:
+            coverage.setdefault(key, []).append((statement.start, statement.end))
+
+    def covered(field, lo, hi):
+        windows = coverage.get(field, ())
+        if lo == hi:
+            return any(a <= lo <= b for a, b in windows)
+        return bool(windows) and not complement(lo, hi, windows)
+
     for r in led.records:
         if not d0 <= r.ts.date() <= d1:
             continue
         extra_c += r.extra_cents or 0
         if r.kind == "fuel":
-            fuel_cost_missing += r.cost_cents is None
-            fuel_qty_missing += r.fuel_l is None
+            fuel_cost_missing += r.cost_cents is None and not covered("fuel_cents", r.ts.date(), r.ts.date())
+            fuel_qty_missing += r.fuel_l is None and not covered("fuel_l", r.ts.date(), r.ts.date())
             fuel_c += r.cost_cents or 0
             fuel_l += r.fuel_l or 0
             fuel_n += 1
         elif r.kind == "charge":
-            elec_cost_missing += r.cost_cents is None
-            elec_qty_missing += r.charge_kwh is None
+            elec_cost_missing += r.cost_cents is None and not covered("elec_cents", r.ts.date(), r.ts.date())
+            elec_qty_missing += r.charge_kwh is None and not covered("elec_kwh", r.ts.date(), r.ts.date())
             elec_c += r.cost_cents or 0
             elec_kwh += r.charge_kwh or 0
             elec_n += 1
@@ -624,11 +816,21 @@ def cash_and_qty(led: Ledger, expenses: list[Exp], d0: date, d1: date) -> dict:
             elif r.charge_type is None and (r.charge_kwh or 0) > 0:
                 charge_type_missing = True
     for s in led.summaries:
-        d = led.summary_diffs.get(s.id, {})
-        sum_fuel_c += _alloc_cents(d.get("fuel_cents"), s.start, s.end, d0, d1)
-        sum_elec_c += _alloc_cents(d.get("elec_cents"), s.start, s.end, d0, d1)
-        sum_fuel_l += _alloc(d.get("fuel_l"), s.start, s.end, d0, d1)
-        sum_elec_kwh += _alloc(d.get("elec_kwh"), s.start, s.end, d0, d1)
+        if s.end < d0 or s.start > d1:
+            continue
+        d = led.summary_diffs[s.id]
+        sum_fuel_c += allocation(d, "fuel_cents", d0, d1)
+        sum_elec_c += allocation(d, "elec_cents", d0, d1)
+        sum_fuel_l += allocation(d, "fuel_l", d0, d1)
+        sum_elec_kwh += allocation(d, "elec_kwh", d0, d1)
+        for qty, cents in (("fuel_l", "fuel_cents"), ("elec_kwh", "elec_cents")):
+            if (d.get(cents) is None and d["_inventory"].get(qty, 0) > 0
+                    and any(max(lo, d0) <= min(hi, d1) for lo, hi in d["_windows"].get(qty, []))
+                    and not covered(cents, max(d0, s.start), min(d1, s.end))):
+                if qty == "fuel_l":
+                    fuel_cost_missing += 1
+                else:
+                    elec_cost_missing += 1
     cats: dict = {}
     amort = 0.0
     for e in expenses:
@@ -664,7 +866,7 @@ def cash_and_qty(led: Ledger, expenses: list[Exp], d0: date, d1: date) -> dict:
 
 
 def period_report(led: Ledger, expenses: list[Exp], d0: date, d1: date, initial_odo=None) -> dict:
-    obs = odo_observations(led, expenses)
+    obs, initial_odo = period_observations(led, expenses, initial_odo)
     km = mileage(obs, d0, d1, initial_odo)
     cash = cash_and_qty(led, expenses, d0, d1)
     can_cost_per_km = km >= 1 and not cash["energy_cost_missing"]

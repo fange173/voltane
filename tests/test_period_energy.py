@@ -69,13 +69,14 @@ def test_cross_month_idle_electricity_stays_in_parked_period():
     ])
     [segment] = led.combined_segments
     idle = led.elec_segments[1].idle_amount
-    driving = segment.elec_kwh - idle
+    # 两段均有 SOC 锚点，1 月耗 20 个百分点、3 月耗 38 个百分点，不能按 1:2 摊。
+    driving = [20 * led.calib.k, 0, 38 * led.calib.k]
     months = [period_report(led, [], *month_bounds(2026, m))["combined"] for m in (1, 2, 3)]
     full = period_report(led, [], date(2026, 1, 1), date(2026, 3, 31))["combined"]
-    for m, km, days in zip(months, [100, 0, 200], [2, 28, 2]):
+    for m, km, days, used in zip(months, [100, 0, 200], [2, 28, 2], driving):
         assert m is not None
         assert m["distance"] == km
-        assert m["elec_kwh"] == pytest.approx(driving * km / 300 + idle * days / 32, abs=0.01)
+        assert m["elec_kwh"] == pytest.approx(used + idle * days / 32, abs=0.01)
         assert m["fuel_l"] == pytest.approx(15 * km / 300)
     assert months[1]["elec_per100"] is None and months[1]["equiv_per100"] is None
     for key, expected in [("distance", 300), ("elec_kwh", segment.elec_kwh), ("fuel_l", 15)]:

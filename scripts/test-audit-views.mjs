@@ -102,3 +102,40 @@ test('VT-040: normalize only displayed negative zero', async () => {
   assert.equal(num(-0.01), '-0.01');
   assert.equal(num(0.01), '0.01');
 });
+
+
+test('首页区分历史综合、独立近期值、未覆盖里程和无法定点的油耗', async () => {
+  const { heroCard, historyCard } = await import('../app/static/js/home.js');
+  const v = { has_fuel: true, has_elec: true, role: 'viewer' };
+  const hero = String(heroCard(v, { spark: {}, latest: {
+    combined: { scope: 'segment', quality: 'B', anchor: 'gauge', start_ts: '2025-05-10', end_ts: '2025-10-23',
+      fuel_l: 33.98, per100: 1.97, elec_per100: 20.12, equiv_per100: 4.23, distance: 1728, uncovered_km: 730 },
+    elec: { quality: 'B', per100: 17.32, end_ts: '2025-12-06', distance: 200 }, fuel: { quality: 'D', per100: null },
+    ledger_fuel_range: { distance: 730, low100: 0, high100: 1.64 }
+  }}));
+  assert.match(hero, /截至 (?:2025-)?10-23/);  // 跨年日期会带年份
+  for (const text of ['历史油电综合段', '后续 730 km 未计入', '独立电耗 17.32', '0–1.64 L/100km']) {
+    assert.ok(hero.includes(text), text);
+  }
+  const history = String(historyCard(v, { days: 60, elec: { per100: 20.3, distance: 2458, added: 499.04,
+                                                            stocks_known: false, stock_delta: null } }));
+  assert.match(history, /购电量折算（非行驶电耗）/);
+  assert.match(history, /期间充入 499.04 kWh/);
+});
+
+test('分段详情将封顶余量、桩表差额与低信号区分开，不用零冒充实测', async () => {
+  const { detailHtml, dedupeSegments } = await import('../app/static/js/records.js');
+  const parked = { energy: 'elec', status: 'ok', kind: 'idle', amount: 25.93, drive_part: 25.93,
+                   idle_amount: 0, idle_capped: true, distance: 166, end_id: 10, start_id: 8, days: 44.6 };
+  assert.deepEqual(dedupeSegments([parked]), [parked]);
+  const html = String(detailHtml({ type: 'record', kind: 'charge', occurred_at: '2025-10-01T09:00',
+    charge_kwh: 16.55, soc_before_pct: 22, soc_after_pct: 100, segments: [parked],
+    charge_balance: { k: 0.201, soc_kwh: 15.678, meter_kwh: 16.55, difference: 0.872 } }, null));
+  assert.match(html, /不可分辨/);
+  assert.match(html, /SOC 折算/);
+  assert.match(html, /0.87 kWh（对账差额，不等同于充电损耗）/);
+  const low = String(detailHtml({ kind: 'snapshot', occurred_at: '2025-12-06', segments: [
+    { energy: 'elec', kind: 'short', status: 'uncertain', distance: 2, amount: .201 }] }, null));
+  assert.match(low, /SOC 变化不足/);
+  assert.doesNotMatch(low, /数据异常（消耗为负）/);
+});

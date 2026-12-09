@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.database import DismissedHint, Record, User, Vehicle, localnow
 from app.engine.aggregate import ledger_start_index, odo_observations
-from app.engine.ledger import Ledger, Point, equiv_per100
+from app.engine.ledger import Ledger, Point, equiv_per100, is_energy_rec, metered_full_cycle, point_added, qty_estimated, stock_delta
 from app.engine.types import Segment
 from app.services import fmt_num, fuel_level_text, load_expenses, load_ledger
 
@@ -125,14 +125,15 @@ def health_report(db: Session, v: Vehicle, user: User) -> dict:
         if top is None or r.odo > top[0]:
             top = (r.odo, r.ts)
     if conflicts:
-        add("odo_order", "warn", f"有 {len(conflicts)} 条记录的里程比更早的记录还小，能耗会算乱：" + "；".join(conflicts[:3]),
+        add("odo_order", "warn", f"有 {len(conflicts)} 条记录的里程比更早的记录还小，冲突区间已暂停结算：" + "；".join(conflicts[:3]),
             "open_records")
     est = [p for p in led.points if p.odo_estimated]
     if est:
         add("est_odo", "info", f"有 {len(est)} 条记录的里程是估算的", "filter_estimated")
     for sid, d in led.summary_diffs.items():
         for w in d.get("warnings", []):
-            add(f"summary_neg:{sid}:{w}", "warn", "有一条汇总的总量小于已逐条记录的量，请检查", "open_summaries")
+            msg = "历史总账日期交叉或重复，冲突部分未叠加" if w.endswith("_overlap") else "汇总小于已登记或已结清的量，请核对账单"
+            add(f"summary_neg:{sid}:{w}", "warn", msg, "open_summaries")
     stale = db.scalars(select(Record).where(
         Record.vehicle_id == v.id, Record.status == "in_progress", Record.deleted_at.is_(None),
         Record.occurred_at < localnow() - timedelta(hours=24)))
@@ -156,7 +157,7 @@ def _level_text(p: Point, energy: str, side: int, led: Ledger, v: Optional[Vehic
     if lv is None:
         return "?"
     r = p.rec
-    k = led.calib.k
+    k = p.k
     if energy == "fuel":
         if side == 1 and r.kind == "fuel" and r.fuel_full:
             return "加满"
@@ -164,8 +165,13 @@ def _level_text(p: Point, energy: str, side: int, led: Ledger, v: Optional[Vehic
             return f"满 − {fmt_num(r.fuel_l)}L"
         tank = led.params.tank_l
         return f"油量 {fuel_level_text(lv.value / tank * 100, v)}" if tank else f"{fmt_num(lv.value)}L"
+    if lv.stock_reference is not None:
+        return "历史上限（相对基准）" if side else f"历史上限 − {fmt_num(r.charge_kwh)}kWh"
     if k:
-        return f"SOC {fmt_num(lv.value / k, 0)}%"
+        field = "soc_after" if side and r.kind == "charge" else "soc_before"
+        inferred = (getattr(r, field) is None or field in r.estimated_fields or
+                    (not side and r.charge_full and r.charge_kwh is not None and not qty_estimated(r, "elec")))
+        return f"SOC {fmt_num(lv.value / k, 0)}%" + ("（推算）" if inferred else "")
     return "充满" if side == 1 else f"满 − {fmt_num(r.charge_kwh)}kWh"
 
 
@@ -180,11 +186,26 @@ def explain(led: Ledger, s: Segment, v: Optional[Vehicle] = None) -> dict:
         amount = s.amount if energy == s.energy or (s.energy == "combined" and energy == "fuel") else s.elec_kwh
         if amount is None:
             continue
+        rows = [p for p in led.points[idx[s.start_id] + 1:idx[s.end_id]] if is_energy_rec(p.rec, energy)]
+        qty_field = "fuel_l" if energy == "fuel" else "charge_kwh"
+        metered = sum(getattr(p.rec, qty_field) or 0 for p in rows if not qty_estimated(p.rec, energy))
+        estimated = sum(point_added(p, energy) or 0 for p in rows
+                        if getattr(p.rec, qty_field) is None or qty_estimated(p.rec, energy))
         if la is None or lb is None:
-            parts.append({"energy": energy, "text": f"期间充电合计 {fmt_num(amount)}kWh（两端没有电量读数）",
+            missing = "起止点" if la is None and lb is None else ("起点" if la is None else "终点")
+            parts.append({"energy": energy, "text": f"缺{missing}可用 SOC；以期间充入量 {fmt_num(amount)} kWh 估算，未扣库存变化",
+                          "amount": amount, "metered": round(metered, 3), "estimated": round(estimated, 3)})
+            continue
+        if metered_full_cycle(a, b, energy):
+            parts.append({"energy": energy, "text": f"同上限满到满：终点桩表 {fmt_num(b.rec.charge_kwh)} kWh"
+                          f" + 期间实充 {fmt_num(metered)} kWh + 期间估算 {fmt_num(estimated)} kWh = {fmt_num(amount)} kWh",
                           "amount": amount})
             continue
-        added = amount - (la.value - lb.value)
+        change = stock_delta(a, b, energy)
+        if change is None:
+            continue
+        shift = change - (la.value - lb.value)
+        added = metered + estimated
         unit = "L" if energy == "fuel" else "kWh"
         parts.append({
             "energy": energy,
@@ -195,11 +216,19 @@ def explain(led: Ledger, s: Segment, v: Optional[Vehicle] = None) -> dict:
             "added": round(added, 2),
             "amount": round(amount, 2),
             "unit": unit,
-            "k": led.calib.k if energy == "elec" else None,
+            "k": b.k if energy == "elec" else None,
+            "start_k": a.k if energy == "elec" else None,
+            "basis_adjustment": round(shift, 3),
+            "metered": round(metered, 3), "estimated": round(estimated, 3),
+            "k_source": b.calib.source if energy == "elec" else None,
         })
     if s.drive_part is not None:
         u = "L" if s.energy == "fuel" else "kWh"
-        parts.append({"energy": s.energy, "text": (
-            f"其中行驶 {fmt_num(s.distance)}km × 平时 {fmt_num(s.drive_base100)}{u}/100km ≈ {fmt_num(s.drive_part)}{u}"
-            f"，其余 {fmt_num(s.idle_amount)}{u} 算静置"), "amount": round(s.idle_amount, 2)})
+        prediction = s.distance * s.drive_base100 / 100
+        text = f"行驶 {fmt_num(s.distance)}km × 基线 {fmt_num(s.drive_base100)}{u}/100km ≈ {fmt_num(prediction)}{u}"
+        if prediction >= s.amount:
+            text += f"；按整段总耗封顶取 {fmt_num(s.drive_part)}{u}，无可分辨的静置余量（不等于实测零）"
+        else:
+            text += f"；剩余 {fmt_num(s.idle_amount)}{u} 为估算静置量"
+        parts.append({"energy": s.energy, "text": text, "amount": round(s.idle_amount, 2)})
     return {"distance": s.distance, "parts": parts}

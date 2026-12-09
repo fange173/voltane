@@ -282,7 +282,7 @@ def test_combined_from_gauge_readings_without_full():
 
 
 def test_hybrid_anomaly_uses_combined_equivalent():
-    recs = [fuel(i + 1, f"2026-04-{i * 5 + 1:02d}T08:00", 1000 + i * 500, liters, 15000, soc=50)
+    recs = [fuel(i + 1, f"2026-04-{i * 5 + 1:02d}T08:00", 1000 + i * 500, liters, 15000, soc=90 - i * 6)
             for i, liters in enumerate([20, 20, 20, 20, 20, 45])]
     led = build_ledger(VehicleParams(**PHEV), recs)
     # 单能源不判断偏高偏低，综合段按折合油耗判断
@@ -523,7 +523,9 @@ def test_partial_readings_only_compare_known_sides_for_missed_hints(energy):
     recs = [snap(1, "2026-01-01", 0, soc=40, fuel_pct=40), partial,
             snap(3, "2026-01-03", 200, soc=60, fuel_pct=60),
             snap(4, "2026-01-04", 300, soc=85, fuel_pct=85)]
-    led = build_ledger(VehicleParams(**PHEV), recs)
+    # 纯电才把明显净回升提示为疑似漏充；插混净回升另有专门用例。
+    params = VehicleParams(**PHEV) if energy == "fuel" else VehicleParams(energy_type="bev", battery_kwh=18)
+    led = build_ledger(params, recs)
     kind = "missed_fuel" if energy == "fuel" else "missed_charge"
     assert [(h.after_id, h.before_id) for h in led.hints if h.kind == kind] == [(1, 2), (3, 4)]
 
@@ -577,8 +579,8 @@ def test_combined_with_measured_soc_respects_missed_charge_and_electric_summary(
 @pytest.mark.parametrize("missed_id, statuses", [(2, ["missed", "ok"]), (3, ["ok", "missed"])])
 def test_short_fuel_interval_never_merges_with_a_missed_interval(missed_id, statuses):
     recs = [fuel(1, "2026-01-01", 0, 20, 15000, soc=60),
-            fuel(2, "2026-01-02", 10, 1, 750, soc=60, missed_before=missed_id == 2),
-            fuel(3, "2026-01-03", 110, 10, 7500, soc=60, missed_before=missed_id == 3)]
+            fuel(2, "2026-01-02", 10, 1, 750, soc=55, missed_before=missed_id == 2),
+            fuel(3, "2026-01-03", 110, 10, 7500, soc=50, missed_before=missed_id == 3)]
     led = build_ledger(VehicleParams(**PHEV), recs)
     for segs in (led.fuel_segments, led.combined_segments):
         assert [(s.start_id, s.end_id) for s in segs] == [(1, 2), (2, 3)]
@@ -640,7 +642,8 @@ def test_audit_full_charge_stock_reference(limits, capacity, expected):
         assert latest_energy(led, "elec")["quality"] != "A"
     else:
         [s] = led.elec_segments
-        assert s.valid and s.quality == "A" and s.per100 == expected
+        assert s.valid and s.per100 == expected
+        assert s.quality == ("A" if limits[0] == limits[1] else "B")
 
 
 @pytest.mark.parametrize("amount,equiv", [(1, None), (8, 10.90)])
@@ -674,7 +677,8 @@ def test_audit_directional_anchors(energy):
         expected = 12
     led = build_ledger(VehicleParams(energy_type="phev", tank_l=50, battery_kwh=18), [a, b])
     [s] = led.fuel_segments if energy == "fuel" else led.elec_segments
-    assert s.valid and s.quality == "A" and s.amount == expected
+    assert s.valid and s.amount == expected
+    assert s.quality == ("A" if energy == "fuel" else "B")
     if energy == "fuel":
         b.fuel_l = None
     else:

@@ -26,11 +26,13 @@ from app.engine.aggregate import (
     energy_totals,
     latest_energy,
     latest_pair,
+    ledger_fuel_range,
     mileage,
     mileage_known,
     month_bounds,
     months_between,
     odo_observations,
+    period_observations,
     period_report,
     rough,
     segment_dict,
@@ -146,12 +148,17 @@ def overview(vehicle_id: int, request: Request, range: str = "month", user: User
     latest = {}
     if led.params.has_fuel:
         latest["fuel"] = latest_energy(led, "fuel")
+        recent = ledger_fuel_range(led)
+        if recent:
+            latest["ledger_fuel_range"] = recent
     if led.params.has_elec:
         latest["elec"] = latest_energy(led, "elec")
-        latest["elec_totals"] = energy_totals(led.elec_segments, d0, d1, obs)
+        latest["elec_totals"] = rep["elec"]
     if led.params.has_fuel and led.params.has_elec:
         pair = latest_pair(led)
         if pair:
+            latest_odo = latest_odo_of(obs, v)
+            pair["uncovered_km"] = round(max(0, latest_odo - pair["end_odo"]), 1) if latest_odo is not None else None
             latest["combined"] = pair
     in_progress = db.scalars(select(Record).where(Record.vehicle_id == v.id, Record.status == "in_progress",
                                                   Record.deleted_at.is_(None)).order_by(Record.occurred_at.desc()))
@@ -226,7 +233,7 @@ def energy(vehicle_id: int, request: Request, date_from: Optional[date] = None, 
         return _etag_json(request, {"months": [], "segments": {}, "totals": {"fuel": None, "elec": None}, "charging": None, "calibration": None})
     d0 = _clamp_from(date_from, span[0])
     d1 = date_to or _today()
-    obs = odo_observations(led, exps)
+    obs, _ = period_observations(led, exps, v.initial_odometer_km)
     months = []
     for m0, m1 in _months(d0, d1):
         rep = period_report(led, exps, m0, m1, v.initial_odometer_km)
@@ -298,7 +305,7 @@ def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional
     for v in vehicles:
         led = load_ledger(db, v)
         exps = load_expenses(db, v.id)
-        ctx.append((v, led, exps, odo_observations(led, exps)))
+        ctx.append((v.id, led, exps, *period_observations(led, exps, v.initial_odometer_km)))
         s = data_span(led, exps)
         if s:
             spans.append(s)
@@ -312,10 +319,10 @@ def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional
         row = {"month": m0.strftime("%Y-%m"), "fuel": 0, "elec": 0, "maintenance": 0, "insurance": 0, "other": 0,
                "summary": 0, "mileage": 0.0, "energy_cost_missing": 0}
         missing_km = False
-        for v, led, exps, obs in ctx:
+        for _, led, exps, obs, initial_odo in ctx:
             rep = cash_and_qty(led, exps, m0, m1)
-            km = mileage(obs, m0, m1, v.initial_odometer_km)
-            if rep["total_cents"] and not km and not mileage_known(obs, m0, m1, v.initial_odometer_km):
+            km = mileage(obs, m0, m1, initial_odo)
+            if rep["total_cents"] and not km and not mileage_known(obs, m0, m1, initial_odo):
                 missing_km = True
             row["fuel"] += rep["fuel_cents"]
             row["elec"] += rep["elec_cents"]
@@ -339,13 +346,13 @@ def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional
     total_km = 0.0
     amort = energy_cost_missing = 0
     missing_km = False
-    for v, led, exps, obs in ctx:
+    for vid, led, exps, obs, initial_odo in ctx:
         cq = cash_and_qty(led, exps, d0, d1)
         amort += cq["amortized_cents"]
         energy_cost_missing += cq["energy_cost_missing"]
-        km = mileage(obs, d0, d1, v.initial_odometer_km)
+        km = mileage(obs, d0, d1, initial_odo)
         total_km += km
-        if cq["amortized_cents"] and not km and not mileage_known(obs, d0, d1, v.initial_odometer_km):
+        if cq["amortized_cents"] and not km and not mileage_known(obs, d0, d1, initial_odo):
             missing_km = True
         cats["fuel"]["cents"] += cq["fuel_cents"]
         cats["fuel"]["count"] += cq["fuel_count"]
@@ -364,7 +371,7 @@ def cost(request: Request, vehicle_id: Optional[int] = None, date_from: Optional
                     prices["fuel" if r.kind == "fuel" else "elec"].append({
                         "ts": iso(r.ts), "price": round(r.cost_cents / 100 / qty, 3),
                         "group": r.fuel_grade if r.kind == "fuel" else ("dc" if r.charge_type == "super" else (r.charge_type or "home")),
-                        "vehicle_id": v.id})
+                        "vehicle_id": vid})
                 if r.place_name:
                     pl = places[(r.kind, r.place_name)]
                     pl["count"] += 1
@@ -404,14 +411,14 @@ def mileage_stats(vehicle_id: int, request: Request, user: User = Depends(get_cu
     v, _ = require_vehicle(db, user, vehicle_id)
     led = load_ledger(db, v)
     exps = load_expenses(db, v.id)
-    obs = odo_observations(led, exps)
+    obs, initial_odo = period_observations(led, exps, v.initial_odometer_km)
     span = data_span(led, exps)
     if not span:
         return _etag_json(request, {"months": [], "points": []})
     months = []
     by_month = {}
     for m0, m1 in _months(span[0], max(span[1], _today())):
-        km = mileage(obs, m0, m1, v.initial_odometer_km)
+        km = mileage(obs, m0, m1, initial_odo)
         by_month[(m0.year, m0.month)] = km
         months.append({"month": m0.strftime("%Y-%m"), "km": km, "days": (m1 - m0).days + 1})
     for m in months:
@@ -452,9 +459,9 @@ def _sentence(rep: dict, prev: Optional[dict], v: Vehicle, has_entries: bool) ->
         pcpk = prev["energy_cost_per_km"] if prev and prev["mileage"] >= MIN_COMPARISON_KM else None
         if pcpk:
             trend = "降到" if cpk < pcpk - 0.005 else ("升到" if cpk > pcpk + 0.005 else "保持在")
-            parts.append(f"每公里能源成本{trend} ¥{cpk:.2f}")
+            parts.append(f"每公里补能支出{trend} ¥{cpk:.2f}")
         else:
-            parts.append(f"每公里能源成本 ¥{cpk:.2f}")
+            parts.append(f"每公里补能支出 ¥{cpk:.2f}")
     if v.energy_type in ("phev", "erev", "bev") and rep.get("home_share") is not None:
         parts.append(f"家充占比 {rep['home_share'] * 100:.0f}%")
     return "，".join(parts) + "。"

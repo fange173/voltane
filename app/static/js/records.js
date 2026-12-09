@@ -395,6 +395,11 @@ export function detailHtml(d, v, focusSegment = null) {
       add("方式", chargeLabel(d.charge_type));
       add("电量", d.soc_before_pct != null || d.soc_after_pct != null ? `${d.soc_before_pct != null ? num(d.soc_before_pct, 0) + "%" : "?"} → ${d.soc_after_pct != null ? num(d.soc_after_pct, 0) + "%" : d.charge_to_limit ? "上限" : "?"}` : null);
       add("充电量", d.charge_kwh != null ? num(d.charge_kwh) + " kWh" + (d.estimated_fields?.includes("charge_kwh") ? "（推算）" : "") : null);
+      if (d.charge_balance) {
+        const b = d.charge_balance;
+        add("SOC 折算", `${num(b.soc_kwh)} kWh（当时 k=${fixed(b.k, 4)} kWh/%${b.inferred_soc ? "，含推算读数" : ""}）`);
+        if (b.difference != null) add("桩表 − SOC 折算", `${num(b.difference)} kWh（对账差额，不等同于充电损耗）`);
+      }
       add("单价", d.charge_unit_price != null ? fixed(d.charge_unit_price, 3) + " 元/度" : null);
       add("时长", d.charge_minutes != null ? Math.floor(d.charge_minutes / 60) + "小时" + (d.charge_minutes % 60) + "分" : null);
       if (d.energy_fee_cents != null) add("电费 / 服务费", `${money(d.energy_fee_cents)} / ${money(d.service_fee_cents)}`);
@@ -426,7 +431,7 @@ export function detailHtml(d, v, focusSegment = null) {
 
 /** 综合段和同区间的油段重复时只显示综合段，并过滤掉无意义的 0 耗电静置段。 */
 export function dedupeSegments(segs) {
-  const displayed = segs.filter((s) => s.kind !== "idle" || s.status !== "ok" || s.anomaly ||
+  const displayed = segs.filter((s) => s.kind !== "idle" || s.status !== "ok" || s.anomaly || s.idle_capped ||
     (s.idle_amount ?? s.amount ?? 0) > 0.05 || (s.energy === "combined" && s.elec_kwh > 0.05));
   const comb = displayed.filter((s) => s.energy === "combined" && s.status === "ok" &&
     (s.kind === "idle" ? s.elec_kwh != null : s.per100 != null && s.elec_per100 != null));
@@ -441,7 +446,9 @@ function segmentCard(s, d, v, { focused = false } = {}) {
   const isComb = s.energy === "combined";
   const unit = s.energy === "fuel" || isComb ? "L" : "kWh";
   const title = isComb ? "本段综合能耗" : s.energy === "fuel" ? (s.kind === "idle" ? "本段静置耗油" : "本段油耗") : s.kind === "idle" ? (s.drive_part != null ? "本段静置耗电（拆分估算）" : "本段静置耗电") : "本段电耗";
-  const uncertain = (s.energy === "fuel" || isComb) && s.amount === 0 ? "油量变化低于油表分辨率" : "误差太大，不显示";
+  const uncertain = s.energy === "elec" ? "不确定：SOC 变化不足或估算误差过大" :
+    s.energy === "fuel" && s.err != null && s.amount != null && Math.abs(s.amount) <= s.err
+      ? "油量变化未超过油表分辨率" : "误差过大或未知，不显示单值";
   const idleSub = s.per_day != null
     ? `${num(s.days, 1)} 天 · ${num(s.per_day)} ${unit}/天${isComb && s.elec_kwh != null && s.days > 0 ? ` · ${num(s.elec_kwh / s.days)} kWh/天` : ""}`
     : s.drive_part != null
@@ -450,9 +457,9 @@ function segmentCard(s, d, v, { focused = false } = {}) {
         ? "含行驶里程，整段计静置"
         : "估算 · 停车时长未知";
   const head = s.status !== "ok"
-    ? html`<span class="badge warn">${{ missed: "有漏记，未计算", negative: "数据异常（消耗为负）", incomplete: "期间有汇总补能，不单独计算", uncertain }[s.status] || "无法计算"}</span>`
+    ? html`<span class="badge warn">${{ missed: "有漏记，未计算", negative: "数据异常（消耗为负）", net_gain: "电量净回升，来源待确认（不推定漏充）", odo_conflict: "里程序列冲突，不计算", incomplete: "期间有汇总补能，不单独计算", uncertain }[s.status] || "无法计算"}</span>`
     : s.kind === "idle"
-      ? html`<b class="num seg-big">${num(s.idle_amount ?? s.amount)} <small>${unit}</small></b>
+      ? html`<b class="num seg-big">${s.idle_capped ? "不可分辨" : num(s.idle_amount ?? s.amount)} <small>${s.idle_capped ? "静置余量" : unit}</small></b>
         ${isComb && s.elec_kwh != null ? html`<b class="num seg-big elec-c">${num(s.elec_kwh)} <small>${s.distance < 1 ? "kWh" : "kWh（本段用电）"}</small></b>` : ""}
         <span class="muted small">${idleSub}</span>${unit === "kWh" ? helpTip(IDLE_HELP) : ""}`
       : isComb
@@ -460,9 +467,10 @@ function segmentCard(s, d, v, { focused = false } = {}) {
         : html`<b class="num seg-big ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${num(s.per100)} <small>${unit}/100km</small></b>${qTag(s.quality, s.err100)}`;
   const parts = s.explain?.parts || [];
   const formula = parts.map((p) => {
-    if (p.text) return html`<div>${p.text}</div>`;
-    const kText = p.k ? html`<span class="faint">（每 1% 电量 ≈ ${fixed(p.k, 3)} kWh）</span>` : "";
-    return html`<div><b>${p.energy === "fuel" ? "油" : "电"}</b>：起点 ${p.start}（${fmtVal(p.start_value, p.unit)}）− 终点 ${p.end}（${fmtVal(p.end_value, p.unit)}）+ 期间补能 ${fmtVal(p.added, p.unit)} = <b>${fmtVal(p.amount, p.unit)}</b> ${kText}</div>`;
+    const evidence = p.metered != null ? html`<div class="tiny muted">区间内实录 ${num(p.metered)} ${p.unit || "kWh"} · 推算 ${num(p.estimated)} ${p.unit || "kWh"}</div>` : "";
+    if (p.text) return html`<div>${p.text}</div>${evidence}`;
+    const kText = p.k ? html`<span class="faint">（当时 k：${p.start_k && p.start_k !== p.k ? fixed(p.start_k, 4) + " → " : ""}${fixed(p.k, 4)} kWh/%${p.k_source === "default" ? "，按容量估算" : ""}）</span>` : "";
+    return html`<div><b>${p.energy === "fuel" ? "油" : "电"}</b>：起点 ${p.start}（${fmtVal(p.start_value, p.unit)}）− 终点 ${p.end}（${fmtVal(p.end_value, p.unit)}）+ 期间补能 ${fmtVal(p.added, p.unit)} ${p.basis_adjustment ? `+ 校准基准修正 (${num(p.basis_adjustment)} kWh)` : ""}= <b>${fmtVal(p.amount, p.unit)}</b> ${kText}</div>${evidence}`;
   });
   const canMark = d.can_edit && s.end_id != null;
   // 里程几乎没动的段本来就只算静置，「不计入行驶能耗」对它没有意义

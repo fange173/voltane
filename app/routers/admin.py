@@ -391,6 +391,8 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
     batch = secrets.token_hex(12)
     groups = {key: [] for key in ("records", "expenses", "summaries", "reminders")}
     seal_legacy_segment_marks(db, v)
+    saved_summaries = db.scalars(select(PeriodSummary).where(PeriodSummary.vehicle_id == v.id,
+                                 PeriodSummary.deleted_at.is_(None))).all()
     for key, rows in groups.items():
         entries = data.get(key, [])
         if not isinstance(entries, list):
@@ -414,7 +416,7 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
                     _apply_expense(row, ExpenseIn(**fields))
                 elif key == "summaries":
                     row = PeriodSummary(vehicle_id=v.id, created_by=user.id, updated_by=user.id)
-                    _apply_summary(row, SummaryIn(**fields))
+                    _apply_summary(row, SummaryIn(**fields), [*saved_summaries, *rows])
                 else:
                     row = Reminder(vehicle_id=v.id, created_by=user.id)
                     _apply_reminder(row, ReminderBody(**fields))

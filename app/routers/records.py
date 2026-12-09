@@ -132,6 +132,9 @@ def _resolve_place(db: Session, v: Vehicle, user: User, body: RecordIn) -> tuple
 
 def _fill(r: Record, body: RecordIn, v: Vehicle) -> None:
     data = body.model_dump()
+    editing_limit = r.kind == "charge" and r.charge_to_limit
+    saved_limit = r.soc_after_pct if editing_limit else None
+    was_inferred = bool(editing_limit and "soc_after" in r.est_fields())
     allowed = FIELDS_BY_KIND[body.kind]
     for f in KIND_SPECIFIC:
         setattr(r, f, data[f] if f in allowed else (False if f in ("fuel_is_full", "charge_to_limit") else None))
@@ -147,7 +150,17 @@ def _fill(r: Record, body: RecordIn, v: Vehicle) -> None:
         r.fuel_level_before_pct = r.fuel_level_after_pct = None
     if r.odometer_km is None:
         r.odometer_estimated = True
-    r.estimated_fields = json.dumps(sorted(set(body.estimated_fields)))
+    estimated = set(body.estimated_fields)
+    if r.kind == "charge" and r.charge_to_limit and r.soc_after_pct is None:
+        if editing_limit:
+            r.soc_after_pct = saved_limit
+            if was_inferred:
+                estimated.add("soc_after")
+        elif body.source == "manual":
+            # 保存勾选时的上限。后续修改车参不能重算这次历史充电的终点。
+            r.soc_after_pct = v.charge_limit_pct
+            estimated.add("soc_after")
+    r.estimated_fields = json.dumps(sorted(estimated))
     r.note = (body.note or "").strip()
 
 
@@ -521,8 +534,8 @@ def prefill(vehicle_id: int, kind: Literal["fuel", "charge", "snapshot", "expens
     last_soc = None
     last_fuel_pct = None
     for p in reversed(led.points):
-        if last_soc is None and led.calib.k and p.elec[1] is not None:
-            last_soc = round(p.elec[1].value / led.calib.k)
+        if last_soc is None and p.k and p.elec[1] is not None and p.elec[1].stock_reference is None:
+            last_soc = round(p.elec[1].value / p.k)
         if last_fuel_pct is None and v.tank_capacity_l and p.fuel[1] is not None:
             last_fuel_pct = round(p.fuel[1].value / v.tank_capacity_l * 100)
         if last_soc is not None and last_fuel_pct is not None:
@@ -555,7 +568,7 @@ def prefill(vehicle_id: int, kind: Literal["fuel", "charge", "snapshot", "expens
                 continue
             p = points.get(r.id)
             level = p.elec[1] if p else None
-            soc = min(100, round(level.value / led.calib.k)) if level and led.calib.k else (
+            soc = min(100, round(level.value / p.k)) if level and p.k and level.stock_reference is None else (
                 (r.soc_after_pct if r.kind == "charge" else r.soc_before_pct)
             )
             item = {"time": iso(r.occurred_at), "id": r.id, "odo": None if r.odometer_estimated else r.odometer_km,
@@ -616,6 +629,17 @@ def get_record(rid: int, user: User = Depends(get_current_user), db: Session = D
                 segs.append(d)
     out = record_dict(r, users_map(db, [r.created_by, r.updated_by]))
     out["segments"] = segs
+    if r.kind == "charge" and r.status == "done":
+        pt = next((p for p in led.points if p.id == rid), None)
+        if pt and pt.k and r.soc_before_pct is not None and r.soc_after_pct is not None:
+            model = (r.soc_after_pct - r.soc_before_pct) * pt.k
+            measured = r.charge_kwh if "charge_kwh" not in pt.rec.estimated_fields else None
+            out["charge_balance"] = {
+                "k": pt.k, "k_source": pt.calib.source, "samples": len(pt.calib.samples),
+                "soc_kwh": round(model, 3), "meter_kwh": measured,
+                "difference": round(measured - model, 3) if measured is not None else None,
+                "inferred_soc": bool({"soc_before", "soc_after"} & pt.rec.estimated_fields),
+            }
     out["can_delete"] = can_delete_entity(role, user, r.created_by) and not v.is_archived
     out["can_edit"] = role in ("owner", "editor") and not v.is_archived
     return out
@@ -664,9 +688,25 @@ def list_summaries(vehicle_id: int, user: User = Depends(get_current_user), db: 
     return [summary_dict(s, led.summary_diffs.get(s.id)) for s in active_summaries(db, v.id)]
 
 
-def _apply_summary(s: PeriodSummary, body: SummaryIn) -> None:
+def _apply_summary(s: PeriodSummary, body: SummaryIn, existing=()) -> None:
     if body.end_date < body.start_date:
         raise HTTPException(400, "结束日期早于开始日期")
+    if (body.start_odometer_km is not None and body.end_odometer_km is not None
+            and body.end_odometer_km < body.start_odometer_km):
+        raise HTTPException(400, "结束里程不能小于开始里程")
+    for other in existing:
+        if other is s or other.mode != "total" or body.mode != "total":
+            continue
+        lo, hi = other.start_date, other.end_date
+        if lo > body.end_date or hi < body.start_date:
+            continue
+        shared = any(any(getattr(body, k) is not None for k in keys) and
+                     any(getattr(other, k) is not None for k in keys)
+                     for keys in (("fuel_liters", "fuel_cents"), ("elec_kwh", "elec_cents")))
+        same = (lo, hi) == (body.start_date, body.end_date)
+        nested = (lo <= body.start_date and hi >= body.end_date) or (body.start_date <= lo and body.end_date >= hi)
+        if shared and (same or not nested):
+            raise HTTPException(400, "同一能源已有相同或交叉日期的总账；请编辑原账单，或使用互不重叠或完全包含的账期")
     for k, val in body.model_dump(exclude={"vehicle_id", "version"}).items():
         setattr(s, k, val)
 
@@ -675,7 +715,7 @@ def _apply_summary(s: PeriodSummary, body: SummaryIn) -> None:
 def create_summary(body: SummaryIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, body.vehicle_id, "editor")
     s = PeriodSummary(vehicle_id=v.id, created_by=user.id, updated_by=user.id)
-    _apply_summary(s, body)
+    _apply_summary(s, body, active_summaries(db, v.id))
     db.add(s)
     bump(v)
     db.flush()
@@ -693,7 +733,7 @@ def update_summary(sid: int, body: SummaryIn, user: User = Depends(get_current_u
     v, _ = require_vehicle(db, user, s.vehicle_id, "editor")
     if body.version is not None and body.version != s.version:
         raise HTTPException(409, "这条汇总刚被别人修改过，请刷新")
-    _apply_summary(s, body)
+    _apply_summary(s, body, active_summaries(db, v.id))
     s.version += 1
     s.updated_by = user.id
     bump(v)

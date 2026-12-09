@@ -239,7 +239,9 @@ def summary_dict(s: PeriodSummary, diff: Optional[dict] = None) -> dict:
         "mode": s.mode, "start_odometer_km": s.start_odometer_km, "end_odometer_km": s.end_odometer_km,
         "fuel_liters": s.fuel_liters, "fuel_cents": s.fuel_cents, "fuel_price": s.fuel_price,
         "elec_kwh": s.elec_kwh, "elec_cents": s.elec_cents, "elec_price": s.elec_price,
-        "note": s.note, "version": s.version, "diff": diff,
+        "note": s.note, "version": s.version,
+        "diff": ({**{k: val for k, val in diff.items() if not k.startswith("_")},
+                  "inventory": diff["_inventory"]} if diff else None),
     }
 
 

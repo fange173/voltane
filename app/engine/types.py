@@ -117,7 +117,7 @@ class Segment:
     amount: Optional[float]  # 消耗量：L 或 kWh（综合段为油量）
     err: Optional[float]
     quality: str
-    status: str = "ok"  # ok | negative | missed | incomplete | uncertain
+    status: str = "ok"  # ok | negative | net_gain | missed | incomplete | uncertain | odo_conflict | unknown
     kind: str = "drive"  # drive | idle | short
     tag: str = "normal"
     excluded: bool = False
@@ -133,6 +133,10 @@ class Segment:
     drive_part: Optional[float] = None
     drive_base100: Optional[float] = None
     record_ids: list = field(default_factory=list)
+    subsegments: list = field(default_factory=list, repr=False)  # 合并短段前的实测区间，供按期分摊
+    end_adjustment: float = 0.0  # 拼接下一段时，边界实量与表显增量之差
+    elec_end_adjustment: float = 0.0  # 综合段的电侧边界差
+    end_adjustment_cents: Optional[int] = 0
 
     @property
     def distance(self) -> float:
@@ -141,6 +145,10 @@ class Segment:
     @property
     def days(self) -> float:
         return max((self.end_ts - self.start_ts).total_seconds() / 86400.0, 0.0)
+
+    @property
+    def idle_capped(self) -> bool:
+        return self.kind == "idle" and self.drive_part is not None and self.drive_part >= self.amount
 
     @property
     def idle_amount(self) -> Optional[float]:

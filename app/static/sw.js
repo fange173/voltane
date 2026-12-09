@@ -1,5 +1,5 @@
 /* 只缓存无用户数据的应用壳；身份、账本、统计及 /api/ 响应不进缓存。 */
-const CACHE = "voltane-shell-v20";
+const CACHE = "voltane-shell-v21";
 const MODULES = ["auth", "charts", "home", "icons", "local-entries", "main", "me", "outbox",
   "record-form", "records", "reminders", "router", "shell", "state", "stats", "ui", "util", "vehicles"];
 const SHELL = ["/", "/static/style.css", "/static/icon.svg", "/static/icon-192.png", "/manifest.webmanifest",

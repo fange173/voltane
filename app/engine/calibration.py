@@ -52,29 +52,34 @@ def _sample(r: Rec) -> Optional[float]:
     return r.charge_kwh / d
 
 
-def calibrate(params: VehicleParams, records: list[Rec]) -> Calibration:
-    """取最近 180 天内最多 10 个有效样本的中位数；没有样本时用电池容量估算。"""
-    charges = sorted((r for r in records if r.kind == "charge"), key=lambda r: r.ts)
-    if charges:
-        cutoff = charges[-1].ts - timedelta(days=SAMPLE_WINDOW_DAYS)
-    samples = []
-    for r in reversed(charges):
-        if r.ts < cutoff:
-            break
-        k = _sample(r)
-        if k is not None:
-            samples.append((r.id, k, r.charge_type, r.ts))
-        if len(samples) >= MAX_SAMPLES:
-            break
+def _calibration(params: VehicleParams, samples: list) -> Calibration:
     ac = [s[1] for s in samples if s[2] not in DC_TYPES]
     dc = [s[1] for s in samples if s[2] in DC_TYPES]
-    k_ac = round(median(ac), 4) if ac else None
-    k_dc = round(median(dc), 4) if dc else None
-
     if samples:
         source = "learned" if len(samples) >= 2 else "single"
-        return Calibration(round(median(s[1] for s in samples), 4), source, samples, k_ac, k_dc)
+        return Calibration(round(median(s[1] for s in samples), 4), source, samples,
+                           round(median(ac), 4) if ac else None, round(median(dc), 4) if dc else None)
     if params.battery_kwh:
-        k = round(params.battery_kwh / DEFAULT_CHARGE_EFF / 100, 4)
-        return Calibration(k, "default", samples, k_ac, k_dc)
-    return Calibration(None, "none", samples, k_ac, k_dc)
+        return Calibration(round(params.battery_kwh / DEFAULT_CHARGE_EFF / 100, 4), "default")
+    return Calibration(None, "none")
+
+
+def calibration_history(params: VehicleParams, records: list[Rec]) -> tuple[dict, Calibration]:
+    """每笔记录只看当时已完成的充电；后续新增样本不会重估已闭合段。"""
+    current = _calibration(params, [])
+    samples = []
+    history = {}
+    for r in sorted(records, key=lambda x: (x.ts, x.id)):
+        live = [s for s in samples if r.ts - s[3] <= timedelta(days=SAMPLE_WINDOW_DAYS)]
+        k = _sample(r)
+        if k is not None:
+            live = [(r.id, k, r.charge_type, r.ts), *live][:MAX_SAMPLES]
+        if live != samples:
+            samples = live
+            current = _calibration(params, samples)
+        history[r.id] = current
+    return history, current
+
+
+def calibrate(params: VehicleParams, records: list[Rec]) -> Calibration:
+    return calibration_history(params, records)[1]

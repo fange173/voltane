@@ -8,7 +8,8 @@ test('离线启动能读取有版本参数的入口、CSS、所有表单模块�
   const origin = 'https://voltane.example';
   const cache = {addAll: async urls => { for (const path of urls) cached.set(path, path); },
     match: async path => cached.get(path), put: async (path, body) => cached.set(path, body)};
-  const caches = {open:async () => cache, keys:async () => ['voltane-shell-v19','unrelated','voltane-shell-v20'],
+  let active;
+  const caches = {open:async key => { active = key; return cache; }, keys:async () => ['voltane-shell-obsolete','unrelated',active],
     delete:async key => deleted.push(key)};
   const scope = {URL, location:{origin}, caches, fetch: async () => { throw new TypeError('offline'); },
     self:{addEventListener:(key,cb)=>handlers[key]=cb, skipWaiting(){},clients:{claim(){}}}};
@@ -16,7 +17,8 @@ test('离线启动能读取有版本参数的入口、CSS、所有表单模块�
   let job;
   handlers.install({waitUntil:p=>{job=p;}});await job;
   handlers.activate({waitUntil:p=>{job=p;}});await job;
-  assert.deepEqual(deleted,['voltane-shell-v19']);
+  assert.match(active, /^voltane-shell-v[0-9]+$/);
+  assert.deepEqual(deleted,['voltane-shell-obsolete']);
   const fetchPath=async (path,mode='cors') => {
     let response;
     handlers.fetch({request:{method:'GET',mode,url:origin+path},respondWith:p=>{response=p;}});

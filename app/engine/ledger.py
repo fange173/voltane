@@ -11,7 +11,8 @@ from datetime import datetime
 from statistics import median
 from typing import Optional
 
-from app.engine.calibration import Calibration, calibrate
+from app.engine.calibration import Calibration, calibration_history
+from app.engine.statements import inventory_overlaps, summary_diffs
 from app.engine.types import Level, Mark, Rec, Segment, Summary, VehicleParams, worse
 
 # 里程小于该值的段视为静置
@@ -44,6 +45,16 @@ class Point:
     odo_estimated: bool
     fuel: tuple = (None, None)  # (before, after) Level
     elec: tuple = (None, None)
+
+    calib: Optional[Calibration] = None
+    elec_offset: float = 0.0  # 校准换挡的账面平移；不是充电量
+    epoch: int = 0
+    odo_conflict: bool = False
+    hybrid: bool = False
+
+    @property
+    def k(self):
+        return self.calib.k if self.calib else None
 
     @property
     def id(self) -> int:
@@ -88,7 +99,7 @@ class Ledger:
 
 
 def order_points(records: list[Rec]) -> list[Point]:
-    """按 (里程, 时间, id) 排序；里程未知的按时间在前后两个已知里程之间线性插值。"""
+    """按实际时间和 id 排序；里程未知的按时间在前后两个已知里程之间线性插值。"""
     by_ts = sorted(records, key=lambda r: (r.ts, r.id))
     known = [(r.ts, r.odo) for r in by_ts if r.odo is not None and not r.odo_estimated]
     pts = []
@@ -111,7 +122,12 @@ def order_points(records: list[Rec]) -> list[Point]:
         else:
             continue
         pts.append(Point(r, round(odo, 1), True))
-    pts.sort(key=lambda p: (p.odo, p.ts, p.id))
+    # 不用里程重排补能事件。矛盾的观测仍可查看、修正，但不能结算。
+    high = None
+    for pt in pts:
+        if not pt.odo_estimated:
+            pt.odo_conflict = high is not None and pt.odo < high
+            high = pt.odo if high is None else max(high, pt.odo)
     return pts
 
 
@@ -158,7 +174,6 @@ def fuel_levels(r: Rec, p: VehicleParams) -> tuple:
 
 def elec_levels(r: Rec, p: VehicleParams, k: Optional[float]) -> tuple:
     est = r.estimated_fields
-    full_ref = p.charge_limit * k if k else 0.0
 
     def soc_level(v, name):
         if v is None or not k:
@@ -177,14 +192,12 @@ def elec_levels(r: Rec, p: VehicleParams, k: Optional[float]) -> tuple:
     after = soc_level(r.soc_after, "soc_after")
     if r.charge_full and r.soc_after is not None and "soc_after" in est and k:
         after = Level(r.soc_after * k, k, "exact")
-    if after is None and r.charge_full:
-        if k:
-            after = Level(full_ref, k, "exact")
-        else:
-            after = Level(0.0, 0.0, "exact", stock_reference=(r.soc_after,))
     if after is None and before is not None and kwh is not None:
         after = Level(before.value + kwh, before.err, kwh_conf or before.conf)
-    if before is None and after is not None and kwh is not None:
+    if after is None and r.charge_full:
+        # 老导入只有“到上限”没有当时读数，不用车辆今天的上限补造绝对 SOC。
+        after = Level(0.0, 0.0, "exact", stock_reference=(r.soc_after,))
+    if after is not None and kwh is not None and (before is None or (r.charge_full and not kwh_conf)):
         before = Level(after.value - kwh, after.err, kwh_conf or after.conf, after.stock_reference)
     return before, after
 
@@ -200,13 +213,64 @@ def is_energy_rec(r: Rec, energy: str) -> bool:
 
 
 def point_added(pt: Point, energy: str) -> Optional[float]:
-    """同类补能优先按存量差，其次取记录量；缺少两种依据时返回未知。"""
+    """优先小票/桩表实量；缺实量时才使用表显差或已标记的估算量。"""
+    if not is_energy_rec(pt.rec, energy):
+        return 0.0
+    receipt = pt.rec.fuel_l if energy == "fuel" else pt.rec.charge_kwh
+    if receipt is not None and not qty_estimated(pt.rec, energy):
+        return receipt
+    before, after = pt.levels(energy)
+    if before is not None and after is not None and before.stock_reference == after.stock_reference:
+        return after.value - before.value
+    return receipt
+
+
+def addition_error(pt: Point, energy: str) -> tuple[float, bool]:
+    if not is_energy_rec(pt.rec, energy):
+        return 0.0, False
+    receipt = pt.rec.fuel_l if energy == "fuel" else pt.rec.charge_kwh
+    if receipt is not None and not qty_estimated(pt.rec, energy):
+        return 0.0, False
+    before, after = pt.levels(energy)
+    err = before.err + after.err if before is not None and after is not None else 0.0
+    return max(err, abs(point_added(pt, energy) or 0) * EST_QTY_ERR), True
+
+
+def boundary_adjustment(pt: Point, energy: str) -> float:
+    """两段拼接时，中间一次补能的实量与库存增加量之差。不冒充静置耗电。"""
     if not is_energy_rec(pt.rec, energy):
         return 0.0
     before, after = pt.levels(energy)
-    if before is not None and after is not None:
-        return after.value - before.value
-    return pt.rec.fuel_l if energy == "fuel" else pt.rec.charge_kwh
+    if before is None or after is None or before.stock_reference != after.stock_reference:
+        return 0.0
+    return point_added(pt, energy) - (after.value - before.value)
+
+
+def metered_full_cycle(a: Point, b: Point, energy: str) -> bool:
+    """同一充电上限的满到满仅依赖终点小票，不需要 SOC 换算系数。"""
+    return (energy == "elec" and a.rec.kind == b.rec.kind == "charge"
+            and a.rec.charge_full and b.rec.charge_full and a.rec.soc_after == b.rec.soc_after
+            and b.rec.charge_kwh is not None and not qty_estimated(b.rec, energy))
+
+
+def stock_delta(a: Point, b: Point, energy: str) -> Optional[float]:
+    if metered_full_cycle(a, b, energy):
+        return b.rec.charge_kwh
+    left, right = a.levels(energy)[1], b.levels(energy)[0]
+    if left is None or right is None or left.stock_reference != right.stock_reference:
+        return None
+    if energy == "elec" and a.epoch != b.epoch:
+        return None
+    adjustment = a.elec_offset - b.elec_offset if energy == "elec" else 0.0
+    return left.value - right.value + adjustment
+
+
+def interval_issue(points, i, j, energy):
+    if any(p.odo_conflict for p in points[i:j + 1]):
+        return "odo_conflict"
+    if _has_missed(points, i, j, energy):
+        return "missed"
+    return None
 
 
 def _has_missed(points, i, j, energy):
@@ -234,33 +298,35 @@ def span(points: list[Point], i: int, j: int, energy: str) -> Span:
     a, b = points[i], points[j]
     la = a.levels(energy)[1]
     lb = b.levels(energy)[0]
-    if _has_missed(points, i, j, energy):
-        return Span(None, 0.0, "D", "missed")
-    if la is None or lb is None:
+    issue = interval_issue(points, i, j, energy)
+    if issue:
+        return Span(None, 0.0, "D", issue)
+    amount = stock_delta(a, b, energy)
+    if amount is None:
         return Span(None, 0.0, "D", "unknown")
-    if la.stock_reference != lb.stock_reference:
-        return Span(None, 0.0, "D", "unknown")
-    amount = la.value - lb.value
     err = la.err + lb.err
     quality = "A" if la.precise and lb.precise else "B"
+    if metered_full_cycle(a, b, energy):
+        err, quality = 0.0, "A"
+    elif energy == "elec" and b.calib.source == "default":
+        quality = "B"
     for m in range(i + 1, j):
         p = points[m]
         q = point_added(p, energy)
-        if q is None:
+        if q is None or q < 0:
             return Span(None, 0.0, "D", "unknown")
         amount += q
-        before, after = p.levels(energy)
-        if before is not None and after is not None:
-            if not (before.precise and after.precise):
-                quality = "B"
-        elif qty_estimated(p.rec, energy):
-            err += q * EST_QTY_ERR
+        qerr, estimated = addition_error(p, energy)
+        err += qerr
+        if estimated:
             quality = "B"
     status = "ok"
-    if amount < 0:
-        status = "negative"
-    elif quality == "B" and err > amount * MAX_REL_ERR:
-        status = "uncertain"
+    if err > 0 and abs(amount) <= err + 1e-9:
+        status, quality = "uncertain", "B"
+    elif amount < 0:
+        status = "net_gain" if energy == "elec" and b.hybrid else "negative"
+    elif err > amount * MAX_REL_ERR + 1e-9:
+        status, quality = "uncertain", "B"
     return Span(round(amount, 3), round(err, 3), quality, status)
 
 
@@ -279,7 +345,14 @@ def _make_segment(points, i, j, energy, sp: Span) -> Segment:
         quality=sp.quality,
         status=sp.status,
         record_ids=[points[m].id for m in range(i, j + 1)],
+        end_adjustment=boundary_adjustment(b, "fuel" if energy == "combined" else energy),
+        elec_end_adjustment=boundary_adjustment(b, "elec") if energy == "combined" else 0.0,
     )
+    adjustment = seg.end_adjustment or seg.elec_end_adjustment
+    if adjustment:
+        qty = b.rec.fuel_l if b.rec.kind == "fuel" else b.rec.charge_kwh
+        seg.end_adjustment_cents = (round(b.rec.cost_cents * adjustment / qty)
+                                    if qty and b.rec.cost_cents is not None else None)
     seg._i, seg._j = i, j  # 供合并短段时重算
     return seg
 
@@ -318,58 +391,11 @@ def _merge_short_anchors(points, pairs, threshold, has_break):
 # ---------- 汇总补差 ----------
 
 
-def summary_diffs(summaries: list[Summary], records: list[Rec], fuel_price: float, elec_price: float) -> dict:
-    """算出每条汇总里「没有逐条记录」的补能量和金额。
-    extra 模式直接取填的数；total 模式用总数减去同期已逐条记录的部分，差额为负时记 0 并给出警告。"""
-    out = {}
-    for s in summaries:
-        inside = [r for r in records if s.start <= r.ts.date() <= s.end]
-        rec = {
-            "fuel_l": sum(r.fuel_l or 0 for r in inside if r.kind == "fuel"),
-            "fuel_cents": sum((r.cost_cents or 0) for r in inside if r.kind == "fuel"),
-            "elec_kwh": sum(r.charge_kwh or 0 for r in inside if r.kind == "charge"),
-            "elec_cents": sum((r.cost_cents or 0) for r in inside if r.kind == "charge"),
-        }
-        fuel_total, fuel_est = s.fuel_l, False
-        if fuel_total is None and s.fuel_cents:
-            fuel_total, fuel_est = s.fuel_cents / 100 / (s.fuel_price or fuel_price), True
-        elec_total, elec_est = s.elec_kwh, False
-        if elec_total is None and s.elec_cents:
-            elec_total, elec_est = s.elec_cents / 100 / (s.elec_price or elec_price), True
-        d = {
-            "mode": s.mode,
-            "fuel_estimated": fuel_est,
-            "elec_estimated": elec_est,
-            "recorded_fuel_l": round(rec["fuel_l"], 2),
-            "recorded_fuel_cents": rec["fuel_cents"],
-            "recorded_elec_kwh": round(rec["elec_kwh"], 2),
-            "recorded_elec_cents": rec["elec_cents"],
-            "warnings": [],
-        }
-        for key, total in (
-            ("fuel_l", fuel_total),
-            ("fuel_cents", s.fuel_cents),
-            ("elec_kwh", elec_total),
-            ("elec_cents", s.elec_cents),
-        ):
-            if total is None:
-                d[key] = None
-                continue
-            diff = total - rec[key] if s.mode == "total" else total
-            if diff < -0.01 and key in ("fuel_l", "elec_kwh"):
-                d["warnings"].append(key.split("_")[0] + "_negative")
-            diff = max(diff, 0)
-            d[key] = round(diff) if key.endswith("cents") else round(diff, 2)
-        out[s.id] = d
-    return out
-
-
 def _summary_overlaps(seg: Segment, summaries, diffs, energy: str) -> bool:
     key = "fuel_l" if energy == "fuel" else "elec_kwh"
     for s in summaries:
-        if not diffs.get(s.id, {}).get(key):
-            continue
-        if seg.start_ts.date() <= s.end and seg.end_ts.date() >= s.start:
+        d = diffs[s.id]
+        if inventory_overlaps(d, key, seg.start_ts.date(), seg.end_ts.date()):
             return True
     return False
 
@@ -408,13 +434,11 @@ def _electricity_cost(points, i, j) -> Optional[int]:
                 return None
             if qty != 0:
                 cents += qty * price * 100
-    after_start, before_end = points[i].elec[1], points[j].elec[0]
-    if after_start is not None and before_end is not None:
-        delta = after_start.value - before_end.value
-        if delta:
-            if price is None:
-                return None
-            cents += delta * price * 100
+    delta = stock_delta(points[i], points[j], "elec")
+    if delta:
+        if price is None:
+            return None
+        cents += delta * price * 100
     return round(max(0, cents))
 
 
@@ -441,7 +465,7 @@ def _fuel_segments(points, p: VehicleParams) -> list[Segment]:
     covered = []
 
     def has_break(a, b):
-        return _has_missed(points, a, b, "fuel") or (p.has_elec and _has_missed(points, a, b, "elec"))
+        return interval_issue(points, a, b, "fuel") or (p.has_elec and interval_issue(points, a, b, "elec"))
 
     for i, j in _merge_short_anchors(points, strict, p.min_segment_km, has_break):
         sp = span(points, i, j, "fuel")
@@ -462,7 +486,7 @@ def _fuel_segments(points, p: VehicleParams) -> list[Segment]:
             seg = _make_segment(points, a, b, "fuel", span(points, a, b, "fuel"))
             seg.anchor = "gauge"
             segs.append(seg)
-    segs.sort(key=lambda s: (s.end_odo, s.end_ts))
+    segs.sort(key=lambda s: (s.end_ts, s.end_id))
     return segs
 
 
@@ -471,7 +495,7 @@ def _elec_segments(points, p: VehicleParams) -> list[Segment]:
     for a, b in _anchor_intervals(points, "elec"):
         sp = span(points, a, b, "elec")
         seg = _make_segment(points, a, b, "elec", sp)
-        if points[b].odo - points[a].odo < IDLE_KM:
+        if 0 <= points[b].odo - points[a].odo < IDLE_KM:
             seg.kind = "idle"
         raw.append(seg)
     # 合并相邻的短行驶段：直接从首段起点到下一段终点重算
@@ -479,17 +503,25 @@ def _elec_segments(points, p: VehicleParams) -> list[Segment]:
     idx = 0
     while idx < len(raw):
         seg = raw[idx]
+        children = [seg]
         while (
             seg.kind == "drive"
             and seg.status == "ok"
             and seg.distance < p.min_segment_km
             and idx + 1 < len(raw)
+            and seg.end_id == raw[idx + 1].start_id
             and raw[idx + 1].kind == "drive"
             and raw[idx + 1].status == "ok"
         ):
             nxt = raw[idx + 1]
-            seg = _make_segment(points, seg._i, nxt._j, "elec", span(points, seg._i, nxt._j, "elec"))
+            merged = span(points, seg._i, nxt._j, "elec")
+            if merged.status != "ok":
+                break
+            children.append(nxt)
+            seg = _make_segment(points, seg._i, nxt._j, "elec", merged)
             idx += 1
+        if len(children) > 1:
+            seg.subsegments = children
         if seg.kind == "drive" and seg.distance < p.min_segment_km:
             seg.kind = "short"
         out.append(seg)
@@ -497,11 +529,12 @@ def _elec_segments(points, p: VehicleParams) -> list[Segment]:
     return out
 
 
-def _combined_segments(points, fuel_segs: list[Segment], k: Optional[float]) -> list[Segment]:
+def _combined_segments(points, fuel_segs: list[Segment]) -> list[Segment]:
     """综合段与油耗段一一对应（加满到加满，以及油表读数之间），同一区间再算期间用电。"""
     segs = []
     for fs in fuel_segs:
         i, j = fs._i, fs._j
+        k = points[j].k
         fsp = span(points, i, j, "fuel")
         seg = _make_segment(points, i, j, "combined", fsp)
         seg.kind = fs.kind
@@ -510,7 +543,7 @@ def _combined_segments(points, fuel_segs: list[Segment], k: Optional[float]) -> 
         if esp.status == "unknown" and (points[i].elec[1] is None or points[j].elec[0] is None):
             # 端点 SOC 不全时只用期间充电量估算，不能把没有记录或缺数量当成零。
             charges = [point_added(pt, "elec") for pt in points[i + 1:j] if is_energy_rec(pt.rec, "elec")]
-            if charges and None not in charges:
+            if charges and all(q is not None and q >= 0 for q in charges):
                 seg.elec_kwh = round(sum(charges), 3)
                 seg.elec_err = COMBINED_SOC_ERR_PCT * k if k else None
                 seg.elec_quality = "B"
@@ -519,6 +552,8 @@ def _combined_segments(points, fuel_segs: list[Segment], k: Optional[float]) -> 
         if seg.status == "ok" and (esp.status == "uncertain" or (
                 seg.elec_quality == "B" and seg.elec_err is not None
                 and seg.elec_err > seg.elec_kwh * MAX_REL_ERR)):
+            seg.status = "uncertain"
+        if seg.status == "ok" and seg.elec_quality == "B" and seg.elec_err is None:
             seg.status = "uncertain"
         if seg.elec_quality is None:
             seg.elec_quality = "D"
@@ -599,36 +634,47 @@ def _detect_idle_anomalies(segs: list[Segment]) -> None:
     """静置段日均耗电明显高于以往静置（如哨兵、空调忘关），与车型无关。"""
     history = []
     for s in segs:
-        if s.status != "ok" or s.kind != "idle" or s.amount is None or s.distance >= IDLE_KM or s.days < IDLE_MIN_DAYS:
+        if (s.status not in ("ok", "uncertain") or s.kind != "idle" or s.amount is None
+                or s.distance >= IDLE_KM or s.days < IDLE_MIN_DAYS or s.excluded or s.tag != "normal"):
             continue
-        v = s.idle_amount / s.days
-        if s.tag == "normal" and not s.excluded and len(history) >= ANOMALY_MIN_BASE:
-            if v > median(history[-20:]) * ANOMALY_HIGH and v >= IDLE_MIN_KWH_DAY:
+        # 低信号的停车段不发布耗电单值，但其上界仍能构成保守基线。
+        low = max(s.amount - (s.err or 0), 0) / s.days
+        upper = max(s.amount + (s.err or 0), 0) / s.days
+        if s.valid and len(history) >= ANOMALY_MIN_BASE:
+            base = median(history[-20:])
+            if low >= max(base * ANOMALY_HIGH, IDLE_MIN_KWH_DAY) and low > base:
                 s.anomaly = "idle_high"
-        if s.anomaly is None and not s.excluded:
-            history.append(v)
+        if s.anomaly is None:
+            history.append(upper)
 
 
-def _detect_missed(points, p: VehicleParams, k: Optional[float]) -> list[Hint]:
+def _detect_missed(points, p: VehicleParams) -> list[Hint]:
     hints = []
     checks = []
-    if p.has_elec and k:
-        checks.append(("elec", "missed_charge", k, 3))
+    if p.has_elec and not p.has_fuel:
+        checks.append(("elec", "missed_charge", None, 3))
     if p.has_fuel and p.tank_l:
         checks.append(("fuel", "missed_fuel", p.tank_l / 100, max(10, 2 * p.gauge_err_pct)))
     for energy, kind, per_pct, threshold_pct in checks:
         prev = None
         for pt in points:
             before, after = pt.levels(energy)
-            if not pt.odo_estimated and before is not None and prev is not None:
+            scale = pt.k if energy == "elec" else per_pct
+            if pt.odo_conflict or not scale:
+                prev = None
+                continue
+            if not pt.odo_estimated and before is not None and before.stock_reference is None and prev is not None:
                 prev_id, value = prev
-                if before.value - value > threshold_pct * per_pct:
+                # 计费可能使用「满减实充」的等价库存；漏记识别仍优先看车机原读数。
+                reading = pt.rec.soc_before if energy == "elec" else pt.rec.fuel_before_pct
+                current = before.value / scale if reading is None else reading
+                if current - value > threshold_pct:
                     hints.append(Hint(
                         f"{kind}:{prev_id}:{pt.id}", kind, prev_id, pt.id,
-                        round(value / per_pct, 1), round(before.value / per_pct, 1),
+                        round(value, 1), round(current, 1),
                     ))
-            if not pt.odo_estimated and after is not None:
-                prev = (pt.id, after.value)
+            if not pt.odo_estimated and after is not None and after.stock_reference is None:
+                prev = (pt.id, after.value / scale)
             elif is_energy_rec(pt.rec, energy):
                 prev = None
     return hints
@@ -642,26 +688,62 @@ def build_ledger(
 ) -> Ledger:
     summaries = summaries or []
     marks = marks or {}
-    calib = calibrate(params, records)
-    k = calib.k
+    history, calib = calibration_history(params, records)
     points = order_points(records)
+    reference = None
+    epoch = 0
+    offset = 0.0
+    full_references = {}
     for pt in points:
+        pt.calib = history[pt.id]
+        pt.hybrid = params.has_fuel and params.has_elec
         if params.has_fuel:
             pt.fuel = fuel_levels(pt.rec, params)
         if params.has_elec:
-            pt.elec = elec_levels(pt.rec, params, k)
+            pt.elec = elec_levels(pt.rec, params, pt.k)
+            # k 改变时，把上一个已观测库存放在新尺子上作为共同零点，
+            # 避免相同 SOC 因系数变动产生凭空耗电，同时不改写历史。
+            if reference is not None:
+                old, side = reference
+                epoch, offset = old.epoch, old.elec_offset
+                if old.k != pt.k:
+                    rebased = elec_levels(old.rec, params, pt.k)[side]
+                    if (old.k and pt.k and rebased is not None and rebased.stock_reference is None
+                            and old.elec[side].stock_reference is None):
+                        offset = old.elec_offset + old.elec[side].value - rebased.value
+                    else:
+                        epoch = old.epoch + 1
+                        offset = 0.0
+            # 同一上限的补后存量必须回到同一基准。否则在系数换挡前插入
+            # 一个普通快照，就会让分段合计偏离满到满实充量。
+            if (pt.k and pt.rec.kind == "charge" and pt.rec.charge_full and pt.elec[1] is not None
+                    and pt.elec[1].stock_reference is None):
+                full = pt.elec[1].value
+                key = (epoch, pt.rec.soc_after)
+                canonical = full_references.setdefault(key, full + offset)
+                offset = canonical - full
+            pt.elec_offset, pt.epoch = offset, epoch
+            if pt.elec[1] is not None:
+                reference = (pt, 1)
+            elif pt.elec[0] is not None:
+                reference = (pt, 0)
 
-    fuel_price = _avg_price([r for r in records if r.kind == "fuel"], "fuel") or 7.5
-    elec_price = _avg_price([r for r in records if r.kind == "charge"], "elec") or 0.6
-    diffs = summary_diffs(summaries, records, fuel_price, elec_price)
+    def price_at(energy, through):
+        # 用历史金额反推数量时，不使用账期之后的单价。
+        receipts = [r for r in records if is_energy_rec(r, energy) and r.ts.date() <= through]
+        price = _avg_price(receipts, energy)
+        return (7.5 if energy == "fuel" else 0.6) if price is None else price
+
+    modeled = {pt.id: point_added(pt, "fuel" if pt.rec.kind == "fuel" else "elec") for pt in points
+               if pt.rec.kind in ("fuel", "charge")}
+    diffs = summary_diffs(summaries, records, modeled, price_at)
     led = Ledger(params, calib, points, records=records, summaries=summaries, summary_diffs=diffs)
 
-    if params.has_fuel:
-        led.fuel_segments = _fuel_segments(points, params)
+    led.fuel_segments = _fuel_segments(points, params) if params.has_fuel else []
     if params.has_elec:
         led.elec_segments = _elec_segments(points, params)
     if params.has_fuel and params.has_elec:
-        led.combined_segments = _combined_segments(points, led.fuel_segments, k)
+        led.combined_segments = _combined_segments(points, led.fuel_segments)
 
     for energy, segs in (("fuel", led.fuel_segments), ("elec", led.elec_segments), ("combined", led.combined_segments)):
         for s in segs:
@@ -678,5 +760,5 @@ def build_ledger(
         if energy == "elec":
             _detect_idle_anomalies(segs)
 
-    led.hints = _detect_missed(points, params, k)
+    led.hints = _detect_missed(points, params)
     return led

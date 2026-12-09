@@ -405,7 +405,7 @@ export async function vehiclePage() {
         ${summaries.length ? html`<div class="card flush list">${summaries.map((s) => html`<button class="list-item" data-sum="${s.id}"><span class="ico sm">${raw(icon("history", 16))}</span>
           <span class="grow">${s.start_date} 至 ${s.end_date} <span class="badge">${s.mode === "total" ? "填账单总数" : "只填漏记部分"}</span>
             <div class="tiny muted">${[s.fuel_liters != null && num(s.fuel_liters) + "L", s.fuel_cents != null && "加油 " + money(s.fuel_cents), s.elec_kwh != null && num(s.elec_kwh) + "kWh", s.elec_cents != null && "充电 " + money(s.elec_cents)].filter(Boolean).join(" · ")}
-            ${s.diff?.warnings?.length ? html` · <span class="warn-c">总量小于已记录量</span>` : ""}</div></span>${raw(icon("right", 16))}</button>`)}</div>`
+            ${s.diff?.warnings?.length ? html` · <span class="warn-c">${s.diff.warnings.some(w => w.endsWith("_overlap")) ? "账期冲突，未重复计入" : "总量小于已结清量"}</span>` : ""}</div></span>${raw(icon("right", 16))}</button>`)}</div>`
           : html`<div class="card"><p class="small muted">一条条记不清时，可以按一段时间填合计（如家充桩 App 的月度度数），系统会自动扣掉已经逐条记过的部分。</p></div>`}
       </div>
 
@@ -665,9 +665,11 @@ function summarySheet(v, s = null) {
     title: s ? "编辑汇总" : "添加汇总",
     render(body, ctx) {
       body.innerHTML = String(html`<div class="stack">
-        <p class="tiny muted">一段时间内没有逐条记录的补能，按合计填写。只用于花费统计和长期粗略能耗，不影响精确能耗段。</p>
+        <p class="tiny muted">一段时间内没有逐条记录的补能，按合计填写。用于花费和长期粗估。含未定位补能的区间不生成精确段；月账与年账只补差，不重复相加。</p>
         <div class="grid-2"><div class="field"><label>开始日期</label><input class="input" type="date" name="start_date" value="${s?.start_date || ""}"></div>
           <div class="field"><label>结束日期</label><input class="input" type="date" name="end_date" value="${s?.end_date || todayISO()}"></div></div>
+        <div class="grid-2"><div class="field"><label>期初里程（选填）</label><input class="input num" name="start_odometer_km" inputmode="decimal" value="${s?.start_odometer_km ?? ""}"></div>
+          <div class="field"><label>期末里程（选填）</label><input class="input num" name="end_odometer_km" inputmode="decimal" value="${s?.end_odometer_km ?? ""}"></div></div>
         <div class="field"><label>填写方式</label><div class="segmented" id="s-mode"><button data-v="extra" class="${!s || s.mode === "extra" ? "on" : ""}">只填漏记部分</button><button data-v="total" class="${s?.mode === "total" ? "on" : ""}">填账单总数（自动扣掉已记）</button></div></div>
         ${v.has_fuel ? html`<div class="grid-3"><div class="field"><label>加油升数</label><input class="input num" name="fuel_liters" inputmode="decimal" value="${s?.fuel_liters ?? ""}"></div>
           <div class="field"><label>加油金额</label><input class="input num" name="fuel_yuan" inputmode="decimal" value="${s?.fuel_cents != null ? s.fuel_cents / 100 : ""}"></div>
@@ -675,7 +677,8 @@ function summarySheet(v, s = null) {
         ${v.has_elec ? html`<div class="grid-3"><div class="field"><label>充电度数</label><input class="input num" name="elec_kwh" inputmode="decimal" value="${s?.elec_kwh ?? ""}"></div>
           <div class="field"><label>充电金额</label><input class="input num" name="elec_yuan" inputmode="decimal" value="${s?.elec_cents != null ? s.elec_cents / 100 : ""}"></div>
           <div class="field"><label>平均电价</label><input class="input num" name="elec_price" inputmode="decimal" value="${s?.elec_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
-        ${s?.diff ? html`<div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>计入的补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}</div>` : ""}
+        ${s?.diff ? html`<div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>购入量补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}
+          ${s.diff.inventory ? html`<br>库存模型补差：${v.has_fuel ? num(s.diff.inventory.fuel_l ?? 0) + "L " : ""}${v.has_elec ? num(s.diff.inventory.elec_kwh ?? 0) + "kWh" : ""}（已扣表显推算量）` : ""}</div>` : ""}
         <div class="field"><label>备注</label><input class="input" name="note" value="${s?.note || ""}" maxlength="200"></div>
         <div class="form-error"></div></div>`);
       const getMode = bindSegmented($("#s-mode", body));
@@ -691,6 +694,7 @@ function summarySheet(v, s = null) {
         const g = (n) => $(`[name=${n}]`, body);
         const payload = {
           vehicle_id: v.id, start_date: g("start_date").value, end_date: g("end_date").value, mode: getMode(),
+          start_odometer_km: toNum(g("start_odometer_km").value), end_odometer_km: toNum(g("end_odometer_km").value),
           fuel_liters: g("fuel_liters") ? toNum(g("fuel_liters").value) : null, fuel_cents: g("fuel_yuan") ? yuanToCents(g("fuel_yuan").value) : null,
           fuel_price: g("fuel_price") ? toNum(g("fuel_price").value) : null,
           elec_kwh: g("elec_kwh") ? toNum(g("elec_kwh").value) : null, elec_cents: g("elec_yuan") ? yuanToCents(g("elec_yuan").value) : null,
