@@ -62,6 +62,8 @@ function mountEntries(el) {
         } else {
           await changePending(uid, item, x => ({ ...x, error: null }));
           await flush();
+          if (state.user?.id === uid && pending(uid).some(x => x.body.client_id === item.body.client_id && !x.error))
+            toast("尚未收到服务器确认，本机副本已保留");
         }
       } else if (op === "detail" && !state.offlineOnly) {
         const { openDetail } = await import("./records.js");

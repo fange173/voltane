@@ -254,6 +254,9 @@ def create_record(body: RecordIn, user: User = Depends(get_current_user), db: Se
         if exist:
             if exist.vehicle_id != v.id or exist.created_by != user.id:
                 raise HTTPException(409, "client_id 冲突")
+            if exist.deleted_at:
+                raise HTTPException(409, detail={"code": "entry_deleted",
+                    "message": "同编号记录已在回收站，未重新入账。请核对后再处理。"})
             return {"record": record_dict(exist, users_map(db, [exist.created_by])), "warnings": [], "replayed": True}
     r = Record(vehicle_id=v.id, created_by=user.id, updated_by=user.id, client_id=body.client_id)
     _fill(r, body, v)

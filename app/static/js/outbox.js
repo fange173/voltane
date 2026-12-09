@@ -35,6 +35,44 @@ export function enqueue(item, expected = state.user?.id) {
   emit("outbox-changed");
 }
 
+/** 新建核对幂等编号，编辑核对原行和版本；代理页面、错误类型和回收项不算成功。 */
+export function savedEntry(result, url, body, recordId = null) {
+  const row = url === "/api/records" ? result?.record : url === "/api/expenses" ? result?.expense : null;
+  if (!Number.isSafeInteger(row?.id) || row.id < 1 || row.vehicle_id !== body.vehicle_id ||
+      (recordId == null ? !body.client_id || row.client_id !== body.client_id :
+        row.id !== recordId || (body.version != null && row.version !== body.version + 1))) {
+    throw new Error("未收到与这笔账匹配的回执，请先核对账本");
+  }
+  if (row.deleted_at) throw new Error("同编号记录已在回收站，请核对后再处理；没有重新入账");
+  return row;
+}
+
+/** 新建遇到不确定回执时先保留原编号；已入账记录的编辑不能作为新记录排队。 */
+export async function submitEntry(url, body, uid, label, recordId = null) {
+  if (!uid || state.user?.id !== uid) throw new Error("账号已变化，未提交");
+  const creating = recordId == null;
+  const item = { url, vehicle_id: body.vehicle_id, body, label };
+  const keepLocal = (error = null, existing_id = null) => {
+    enqueue({ ...item, error, ...(existing_id ? { existing_id } : {}) }, uid);
+    return { local: true, message: error };
+  };
+  let result;
+  try {
+    result = await api(creating ? url : url + "/" + recordId, {
+      method: creating ? "POST" : "PUT", body, headers: { "X-Voltane-Account": String(uid) },
+    });
+  } catch (err) {
+    if (!creating || (err.status !== 0 && !(err.status >= 500))) throw err;
+    return keepLocal(err.status === 0 ? null : "服务器未确认入账，请先核对后按原编号重试");
+  }
+  let saved;
+  try { saved = savedEntry(result, url, body, recordId); }
+  catch (err) { if (!creating) throw err; return keepLocal(err.message); }
+  if (creating && result.replayed)
+    return keepLocal("服务器已有同编号记录，请核对后移除本机副本；没有覆盖已入账内容", saved.id);
+  return { result };
+}
+
 function exclusive(key, handler) {
   if (globalThis.navigator?.locks?.request) {
     return navigator.locks.request(key, { ifAvailable: true }, lock => lock ? handler() : false);
@@ -87,8 +125,12 @@ export async function flush() {
         if (localStorage.getItem(key) !== original || state.user?.id !== uid) return "skip";
         try {
           const result = await api(it.url, { method: "POST", body: it.body, headers: { "X-Voltane-Account": String(uid) } });
-          const saved = result?.record ?? result?.expense;
-          if (!saved?.id || saved.client_id !== it.body.client_id || saved.vehicle_id !== it.vehicle_id) return "skip";
+          let saved;
+          try { saved = savedEntry(result, it.url, it.body); }
+          catch (err) {
+            if (localStorage.getItem(key) === original) put(key, { ...it, error: err.message });
+            return "next";
+          }
           if (localStorage.getItem(key) === original) {
             if (result.replayed && it.edited) {
               put(key, { ...it, existing_id: saved.id, error: "服务器已有同一编号的记录，请核对后移除本机副本；没有覆盖已入账内容" });

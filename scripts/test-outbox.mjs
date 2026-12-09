@@ -102,3 +102,55 @@ test('离线只写本机；修改、拒绝写入、幂等冲突和人工移除�
     assert.equal(pending().length, 0);
   } finally { state.offlineOnly = false; }
 });
+
+test('在线和发件箱核对同一回执；不确定创建保留原编号，编辑失败不排成新账', async () => {
+  const { submitEntry, pending, savedEntry, changePending, flush } = await import('../app/static/js/outbox.js');
+  const storage = new Map();
+  const original = { fetch: globalThis.fetch, storage: globalThis.localStorage, user: state.user, offline: state.offlineOnly };
+  state.user = {id: 17}; state.offlineOnly = false;
+  globalThis.localStorage = { get length() {return storage.size}, key: i => [...storage.keys()][i],
+    getItem: k => storage.get(k) ?? null, setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) };
+  const body = { client_id:'qa-exp-017', vehicle_id:4, amount_cents:1250 };
+  const expense = { ...body, id:81, version:1 };
+  const submit = (id = null, value = body) => submitEntry('/api/expenses', value, 17, '费用', id);
+  const reply = data => async () => Response.json(data);
+  try {
+    globalThis.fetch = reply({ expense });
+    assert.equal((await submit()).result.expense.id, 81);
+    for (const invalid of [{record:expense}, {expense:{...expense, vehicle_id:2}}, {expense:{...expense, client_id:'other'}},
+      {expense:{...expense,id:true}}, {expense:{...expense,deleted_at:'2099-04-13'}}, null]) {
+      assert.throws(() => savedEntry(invalid, '/api/expenses', body));
+    }
+    globalThis.fetch = async () => new Response('<html>服务暂不可用</html>');
+    assert.equal((await submit()).local,true);
+    assert.match(pending()[0].error,/回执/);
+    let sends = 0;
+    globalThis.fetch = async (_, opts) => { sends++; assert.equal(opts.headers['X-Voltane-Account'],'17');
+      assert.deepEqual(JSON.parse(opts.body),body); return Response.json({expense}); };
+    await flush();
+    assert.equal(sends,0);
+    await changePending(17, pending()[0], it => ({...it,error:null}));
+    await flush();
+    assert.equal(sends,1); assert.deepEqual(pending(),[]);
+    globalThis.fetch = reply({expense,replayed:true});
+    assert.equal((await submit()).local,true);
+    assert.equal(pending()[0].existing_id,81);
+    await changePending(17,pending()[0],null);
+    const edit = {vehicle_id:4,amount_cents:1500,version:1};
+    for (const bad of [null, {expense}, {expense:{...expense,id:99,version:2}}]) {
+      globalThis.fetch = reply(bad);
+      await assert.rejects(submit(81,edit),/回执/);
+      assert.deepEqual(pending(),[]);
+    }
+    globalThis.fetch = reply({expense:{...expense,...edit,version:2}});
+    assert.equal((await submit(81,edit)).result.expense.version,2);
+    globalThis.fetch = async () => Response.json({detail:'不可写'}, {status:403});
+    await assert.rejects(submit(), /不可写/); assert.deepEqual(pending(),[]);
+    globalThis.fetch = async () => ({text:async () => { throw new Error('body stream closed'); }});
+    const local = await submit(); assert.equal(local.local,true); assert.equal(pending()[0].body.client_id,body.client_id);
+    await changePending(17,pending()[0],null);
+    globalThis.localStorage.setItem = () => { throw new Error('storage unavailable'); };
+    await assert.rejects(submit(), /尚未保存/);
+  } finally { globalThis.fetch = original.fetch; globalThis.localStorage = original.storage;
+    state.user = original.user; state.offlineOnly = original.offline; }
+});

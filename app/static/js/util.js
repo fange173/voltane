@@ -33,7 +33,9 @@ export async function api(path, { method = "GET", body, headers = {}, raw = fals
   }
   if (raw) return res;
   let data = null;
-  const text = await res.text();
+  let text;
+  try { text = await res.text(); }
+  catch { throw new ApiError(0, "回执接收中断，暂不能确认结果"); }
   if (text) {
     try {
       data = JSON.parse(text);

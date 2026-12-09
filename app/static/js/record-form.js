@@ -1,7 +1,7 @@
 /* record-form.js — 加油 / 充电 / 状态快照 / 费用 表单
    自动推算规则（方案 4.10.3）：字段为空时才自动填，填了以用户为准；自动填的数量记入 estimated_fields。 */
 import { CATEGORY_ICON, icon } from "./icons.js";
-import { changePending, enqueue, flush } from "./outbox.js";
+import { changePending, submitEntry, flush } from "./outbox.js";
 import {
   CHARGE_LABEL,
   EXPENSE_LABEL,
@@ -151,26 +151,27 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
   const kinds = [v.has_fuel && "fuel", v.has_elec && "charge", "snapshot", "expense"].filter(Boolean);
   if (!kinds.includes(kind)) kind = kinds[0];
 
-  let ctxRef;
   const st = { ownerId: state.user?.id, queuedItem, coords: record ? { lat: record.lat, lng: record.lng } : null, kind, prefill: null, place: null, est: new Set(), estSticky: new Set(), lastEdited: [], time: null, record };
 
   const titleOf = (k) => (k === "expense" ? "记费用" : KIND_TITLE[k]);
   await sheet({
     title: queuedItem ? "编辑本机待同步记录" : isEdit ? (finish ? "结束充电" : "编辑" + KIND_TITLE[kind]) : titleOf(kind),
+    onClose() { finishDraft(st, true); st.dismissDraft?.(); },
     render(body, ctx) {
-      ctxRef = ctx;
       body.innerHTML = String(html`
         ${!isEdit ? html`<div class="segmented kind-seg" style="margin-bottom:14px">${kinds.map((k) =>
           html`<button type="button" data-v="${k}" data-tone="${k === "charge" ? "elec" : k === "expense" ? "expense" : k}" class="${k === kind ? "on" : ""}">${raw(icon(k === "fuel" ? "fuel" : k === "charge" ? "bolt" : k === "snapshot" ? "gauge" : "receipt", 16))}${k === "snapshot" ? "快照" : KIND_TITLE[k]}</button>`)}</div>` : ""}
-        <form class="rec-form stack" autocomplete="off" novalidate></form>`);
+        <div data-form-slot></div>`);
       const seg = $(".kind-seg", body);
       if (seg) {
         seg.addEventListener("click", (e) => {
           const b = e.target.closest("button[data-v]");
-          if (!b || b.dataset.v === st.kind) return;
+          if (!b || b.dataset.v === st.kind || st.submitting) return;
           $$("button", seg).forEach((x) => x.classList.toggle("on", x === b));
-          clearTimeout(st.draftT);
+          finishDraft(st, true);
           const keep = snapshotCommon(body, st);
+          st.clientId = null;
+          st.coords = null;
           st.kind = b.dataset.v;
           ctx.setTitle(titleOf(st.kind));
           renderForm(body, ctx, v, st, { record: null, keep, preset: {} });
@@ -191,7 +192,15 @@ function snapshotCommon(body, st) {
 }
 
 async function renderForm(body, ctx, v, st, { record, finish = false, keep = null, preset = {} }) {
-  const form = $("form", body);
+  st.dismissDraft?.();
+  st.dismissDraft = null;
+  // 类型切换时丢弃旧表单及其监听器，避免旧费用草稿处理器写入新的加油表单。
+  const form = document.createElement("form");
+  form.className = "rec-form stack";
+  form.autocomplete = "off";
+  form.noValidate = true;
+  form.addEventListener("submit", e => e.preventDefault());
+  $("[data-form-slot]", body).replaceChildren(form);
   const kind = st.kind;
   // 已保存记录里的估算字段原样保留（仍算估算），用户改了对应字段才去掉
   st.estSticky = new Set(record?.estimated_fields || []);
@@ -273,7 +282,7 @@ async function renderForm(body, ctx, v, st, { record, finish = false, keep = nul
     fillRecord(form, v, st, record, finish);
   } else {
     applyDefaults(form, v, st, kind, keep, preset);
-    restoreDraft(form, v, st, kind);
+    restoreDraft(form, v, st, () => renderForm(body, ctx, v, st, { record: null, preset: {} }));
   }
   recompute(form, v, st);
 
@@ -306,6 +315,7 @@ function wireCommon(form, v, st) {
     form.occurred_at.value = localISO(d);
     $$("[data-t]", form).forEach((x) => x.classList.toggle("on", x === c));
     recompute(form, v, st);
+    saveDraft(form, v, st);
   });
   // 单选胶囊
   for (const [sel, name] of [["[data-grade]", "fuel_grade"], ["[data-ctype]", "charge_type"], ["[data-snap]", "snapshot_tag"]]) {
@@ -315,6 +325,7 @@ function wireCommon(form, v, st) {
         form.dataset[name] = $(".chip.on", el)?.dataset.v || "";
         if (name === "charge_type") invalidateEstimates(form, st, name);
         recompute(form, v, st);
+        saveDraft(form, v, st);
       } });
     }
   }
@@ -322,7 +333,8 @@ function wireCommon(form, v, st) {
     const c = e.target.closest("[data-v]");
     if (!c) return;
     const t = form.note;
-    t.value = t.value ? (t.value.includes(c.dataset.v) ? t.value : t.value + " " + c.dataset.v) : c.dataset.v;
+    setUser(t, t.value ? (t.value.includes(c.dataset.v) ? t.value : t.value + " " + c.dataset.v) : c.dataset.v);
+    saveDraft(form, v, st);
   });
   // 地点
   const pc = $("[data-place-chips]", form);
@@ -332,6 +344,7 @@ function wireCommon(form, v, st) {
       if (!c) return;
       if (c.dataset.v === "__other") return pickPlace(form, v, st);
       setPlace(form, v, st, c.dataset.v ? st.prefill.places.find((p) => String(p.id) === c.dataset.v) : null);
+      saveDraft(form, v, st);
     });
   }
   $("[data-geo]", form)?.addEventListener("click", () => locate(form, v, st));
@@ -339,12 +352,14 @@ function wireCommon(form, v, st) {
     const cur = st.place;
     if (!cur || cur.id) return;
     const kind = st.kind === "fuel" ? "gas_station" : form.dataset.charge_type === "home" ? "home_charger" : "charge_station";
-    setLoading(e.currentTarget, true);
+    const btn = e.currentTarget;
+    setLoading(btn, true);
     try {
       const pl = await api("/api/places", { method: "POST", body: { vehicle_id: v.id, shared: true, name: cur.name, kind,
         default_charge_type: st.kind === "charge" ? form.dataset.charge_type || null : null,
         default_fuel_grade: st.kind === "fuel" ? form.dataset.fuel_grade || null : null,
         last_unit_price: toNum(form[st.kind === "fuel" ? "fuel_unit_price" : "charge_unit_price"]?.value) } });
+      if (!form.isConnected) return;
       st.prefill.places = [pl, ...(st.prefill.places || [])];
       $(".chip.tmp", form)?.remove();
       setPlace(form, v, st, pl);
@@ -352,7 +367,7 @@ function wireCommon(form, v, st) {
     } catch (ex) {
       toastError(ex);
     } finally {
-      setLoading(e.currentTarget, false);
+      setLoading(btn, false);
     }
   });
   // 同上次
@@ -374,6 +389,7 @@ function wireCommon(form, v, st) {
     } else if (l.place_name) setPlace(form, v, st, { id: null, name: l.place_name });
     if (st.kind === "fuel") form.fuel_is_full.checked = !!l.fuel_is_full;
     recompute(form, v, st);
+    saveDraft(form, v, st);
     toast(st.kind === "fuel" ? "已复制上次的地点、标号和单价" : "已复制上次的地点和方式");
   });
   // 数字输入：记录用户手动改过的字段
@@ -629,12 +645,13 @@ async function pickPlace(form, v, st) {
       setTimeout(() => q.focus(), 250);
     },
   });
-  if (res) setPlace(form, v, st, res);
+  if (res && form.isConnected && !st.submitting) { setPlace(form, v, st, res); saveDraft(form, v, st); }
 }
 
 function locate(form, v, st) {
   navigator.geolocation.getCurrentPosition(
     (pos) => {
+      if (!form.isConnected || st.submitting) return;
       const { latitude: lat, longitude: lng } = pos.coords;
       st.coords = { lat, lng };
       let best = null;
@@ -649,6 +666,7 @@ function locate(form, v, st) {
       }
       if (best && bd < 300) {
         setPlace(form, v, st, best);
+        saveDraft(form, v, st);
         toast(`已定位到「${best.name}」`);
       } else toast("附近 300 米内没有常用地点，已记下坐标");
     },
@@ -667,8 +685,8 @@ function haversine(a1, o1, a2, o2) {
 /* ---------- 默认值、编辑回填、草稿 ---------- */
 
 function applyDefaults(form, v, st, kind, keep, preset) {
-  if (keep?.odometer_km) setUser(form.odometer_km, keep.odometer_km);
-  if (keep?.note) form.note.value = keep.note;
+  if (keep?.odometer_km != null) setUser(form.odometer_km, keep.odometer_km);
+  if (keep?.note) setUser(form.note, keep.note);
   if (kind === "fuel") selectChip(form, "[data-grade]", "fuel_grade", v.default_fuel_grade || "92");
   if (kind === "charge") selectChip(form, "[data-ctype]", "charge_type", v.default_charge_type || "home");
   if (kind === "snapshot") selectChip(form, "[data-snap]", "snapshot_tag", preset.snapshot_tag || "other");
@@ -738,10 +756,18 @@ function fillRecord(form, v, st, r, finish) {
 
 const draftKey = (v, st) => `draft:${st.ownerId}:${v.id}:${st.kind}`;
 
+function finishDraft(st, write) {
+  clearTimeout(st.draftT);
+  const pending = st.writeDraft;
+  st.writeDraft = null;
+  if (write) pending?.();
+}
+
 function saveDraft(form, v, st) {
   if (form.dataset.edit) return;
   clearTimeout(st.draftT);
-  st.draftT = setTimeout(() => {
+  const key = draftKey(v, st);
+  st.writeDraft = () => {
     if (state.user?.id !== st.ownerId) return;
     const vals = {};
     $$("input.input, textarea.input, select.input, input[type=hidden]", form).forEach((i) => {
@@ -752,30 +778,30 @@ function saveDraft(form, v, st) {
     vals.occurred_at = form.occurred_at.value;
     vals.__place = st.place;
     vals.__ts = Date.now();
-    store.set(draftKey(v, st), vals);
-  }, 400);
+    store.set(key, vals);
+  };
+  st.draftT = setTimeout(() => finishDraft(st, true), 400);
 }
 
-function restoreDraft(form, v, st) {
+function restoreDraft(form, v, st, resetForm) {
   const d = store.get(draftKey(v, st));
   if (!d || Date.now() - d.__ts > 24 * 3600 * 1000) return;
   const keys = Object.keys(d).filter((k) => !k.startsWith("__") && !k.startsWith("cb:") && k !== "occurred_at");
-  if (!keys.length && !d.__place && !Object.keys(d).some(k => k.startsWith("cb:") && d[k])) return;
   if (d.occurred_at) form.occurred_at.value = d.occurred_at;
   for (const k of keys) if (form[k] && !form[k].readOnly) setUser(form[k], d[k]);
   for (const k of Object.keys(d).filter((x) => x.startsWith("cb:"))) if (form[k.slice(3)]) form[k.slice(3)].checked = d[k];
+  if (form.odo_unknown?.checked) form.odometer_km.disabled = true;
   for (const [k, val] of Object.entries(d.__ds || {})) {
     const sel = { fuel_grade: "[data-grade]", charge_type: "[data-ctype]", snapshot_tag: "[data-snap]" }[k];
     if (sel) selectChip(form, sel, k, val);
   }
   if (d.__place) setPlace(form, v, st, d.__place, { defaults: false });
-  toast("已恢复上次没保存的内容", {
+  st.dismissDraft = toast("已恢复上次没保存的内容", {
     action: { label: "清空", onClick: () => {
-      clearTimeout(st.draftT); store.del(draftKey(v, st));
-      $$("input.input, textarea.input", form).forEach((i) => {
-        if (i.name !== "occurred_at") setUser(i, "");
-      });
-      recompute(form, v, st);
+      if (!form.isConnected || st.submitting || state.user?.id !== st.ownerId) return;
+      finishDraft(st, false); store.del(draftKey(v, st));
+      st.coords = st.clientId = null;
+      resetForm();
     } },
   });
 }
@@ -1086,7 +1112,26 @@ function validate(form, b, st) {
   return "";
 }
 
+// 同一抽屉的所有保存入口共用锁；确认前不可切类型或再次送出不同载荷。
+function submitting(form, ctx, st, btn, on) {
+  if (!on && ctx.root.querySelector(".sheet.closing")) return;
+  st.submitting = on;
+  form.inert = ctx.foot.inert = on;
+  const tabs = $(".kind-seg", ctx.body);
+  if (tabs) tabs.inert = on;
+  setLoading(btn, on);
+}
+
+function draftReceipt(v, st) {
+  finishDraft(st, true);
+  const key = draftKey(v, st), snapshot = JSON.stringify(store.get(key));
+  return () => {
+    if (JSON.stringify(store.get(key)) === snapshot) store.del(key);
+  };
+}
+
 async function save(form, ctx, v, st, { record, again = false, startOnly = false, btn }) {
+  if (st.submitting) return;
   const errEl = $(".form-error", form);
   if (state.user?.id !== st.ownerId) { errEl.textContent = "账号已切换，未提交"; return; }
   const body = collect(form, v, st, { startOnly: startOnly || st.queuedItem?.body.status === "in_progress" });
@@ -1095,49 +1140,47 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
   if (err) return;
   if (!record) body.client_id = (st.clientId ??= uuid());
   else body.version = record.version;
-  setLoading(btn, true);
+  submitting(form, ctx, st, btn, true);
+  const clearDraft = record ? () => {} : draftReceipt(v, st);
   try {
     if (st.queuedItem) { await saveQueued(st, body); ctx.close(true); return; }
-    let res;
-    try {
-      res = await api(record ? `/api/records/${record.id}` : "/api/records", { method: record ? "PUT" : "POST", body, headers: { "X-Voltane-Account": String(st.ownerId) } });
-    } catch (e) {
-      if (e.status === 409 && e.detail?.code === "duplicate") {
-        setLoading(btn, false);
+    const send = data => submitEntry("/api/records", data, st.ownerId, KIND_TITLE[data.kind], record?.id);
+    let outcome;
+    try { outcome = await send(body); }
+    catch (e) {
+      if (!record && e.status === 409 && e.detail?.code === "duplicate") {
         const go = await confirmDialog({ title: "可能重复", message: esc(e.detail.message) + "<br>仍然保存吗？", ok: "仍然保存" });
-        if (!go) return;
-        setLoading(btn, true);
-        res = await api("/api/records", { method: "POST", body: { ...body, force: true }, headers: { "X-Voltane-Account": String(st.ownerId) } });
+        if (!go || !form.isConnected) return;
+        outcome = await send({ ...body, force: true });
       } else if (e.status === 409 && e.detail?.code === "conflict") {
         toast(e.detail.message, { error: true });
         ctx.close();
         emit("data-changed");
         return;
-      } else if (e.status === 0 && !record) {
-        enqueue({ url: "/api/records", body, label: KIND_TITLE[body.kind], vehicle_id: v.id }, st.ownerId);
-        clearTimeout(st.draftT); store.del(draftKey(v, st));
-        finishLocalSave(ctx, st.kind, v, again);
-        return;
       } else throw e;
     }
-    if (!record) { clearTimeout(st.draftT); store.del(draftKey(v, st)); }
+    if (state.user?.id !== st.ownerId) return;
+    clearDraft();
+    if (outcome.local) { finishLocalSave(ctx, st.kind, v, again, outcome.message); return; }
+    const res = outcome.result;
     maybeSuggestPlace(v, body);
     afterSave(res, record, startOnly);
-    if (again) {
+    if (again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing")) {
       ctx.close(true);
       setTimeout(() => openRecordForm({ kind: st.kind, vehicle: v }), 220);
     } else ctx.close(true);
   } catch (e) {
     errEl.textContent = e.message;
   } finally {
-    setLoading(btn, false);
+    submitting(form, ctx, st, btn, false);
   }
 }
 
-function finishLocalSave(ctx, kind, vehicle, again) {
-  toast("已保存到本机", { sub: "尚未入账，联网核对账号后同步" });
+function finishLocalSave(ctx, kind, vehicle, again, message) {
+  const reopen = again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing");
+  toast(message ? "本机副本已保留，入账待核对" : "已保存到本机", { sub: message || "尚未收到服务器确认，联网核对账号后同步" });
   ctx.close(true);
-  if (again) setTimeout(() => openRecordForm({ kind, vehicle }), 220);
+  if (reopen) setTimeout(() => openRecordForm({ kind, vehicle }), 220);
 }
 
 async function saveQueued(st, body) {
@@ -1232,7 +1275,7 @@ function bindExpenseDraft(form, v, st, getCategory, setCategory) {
     if (Object.hasOwn(EXPENSE_LABEL, draft.category)) setCategory(draft.category);
     for (const field of ins) field.value = draft.ins?.[field.dataset.ins] || "";
     form.amount.dataset.user = draft.manualAmount || "";
-    toast("已恢复上次未保存的费用");
+    st.dismissDraft = toast("已恢复上次未保存的费用");
   }
   const save = () => {
     if (state.user?.id !== st.ownerId) return;
@@ -1256,7 +1299,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
         <div class="ins-items">${INSURANCE_ITEMS.map((n) => html`<div class="input-wrap"><span class="ins-name">${n}</span><input class="input num" data-ins="${n}" inputmode="decimal" placeholder="–"><span class="unit">元</span></div>`)}</div></div>
       <div class="grid-2"><div class="field"><label>保险起期</label><input class="input" type="date" name="period_start"></div>
         <div class="field"><label>保险止期</label><input class="input" type="date" name="period_end"></div></div>
-      <span class="hint tiny muted">保存后会自动更新「保险到期」提醒</span>
+      <span class="hint tiny muted">止期可留空；填入保单上的止期后才据此更新「保险到期」提醒。</span>
     </div>
     ${timeField(time)}
     ${numField("odometer_km", "里程（可选）", "km", { mode: "numeric", ph: "输入仪表盘总里程" })}
@@ -1283,15 +1326,17 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   };
   form.occurred_at.addEventListener("input", updatePlaceholder);
   form.occurred_at.addEventListener("change", updatePlaceholder);
+  const syncInsuranceAmount = () => {
+    if (form.amount.dataset.user) return;
+    const entered = category === "insurance" ? $$("[data-ins]", form).map(i => i.value.trim()).filter(s => s !== "") : [];
+    const values = entered.map(toNum);
+    const complete = values.length > 0 && values.every(v => v != null && v >= 0);
+    form.amount.value = complete ? (values.reduce((a, n) => a + Math.round(n * 100), 0) / 100).toFixed(2) : "";
+    form.amount.classList.toggle("auto", complete);
+  };
   const syncCat = () => {
     insBlock.classList.toggle("hidden", category !== "insurance");
-    if (category === "insurance" && !form.period_start.value) {
-      const d = parseLocal(form.occurred_at.value) || new Date();
-      const s = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
-      const e = new Date(s.getFullYear() + 1, s.getMonth(), s.getDate() - 1);
-      form.period_start.value = localISO(s).slice(0, 10);
-      form.period_end.value = localISO(e).slice(0, 10);
-    }
+    syncInsuranceAmount();
   };
   $(".cat-grid", form).addEventListener("click", (e) => {
     const b = e.target.closest("[data-cat]");
@@ -1302,11 +1347,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   });
   form.addEventListener("input", (e) => {
     if (e.target.dataset.ins != null) {
-      const sum = $$("[data-ins]", form).reduce((a, i) => a + (toNum(i.value) || 0), 0);
-      if (sum > 0 && !form.amount.dataset.user) {
-        form.amount.value = fixed(sum).replace(/,/g, "");
-        form.amount.classList.add("auto");
-      }
+      syncInsuranceAmount();
     } else if (e.target.name === "amount") {
       form.amount.dataset.user = form.amount.value ? "1" : "";
       form.amount.classList.remove("auto");
@@ -1326,10 +1367,11 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
       const i = $$("[data-ins]", form).find(el => el.dataset.ins === it.name);
       if (i) i.value = it.cents / 100;
     }
-      } else {
-    if (keep?.odometer_km) form.odometer_km.value = keep.odometer_km;
+  } else {
+    if (keep?.odometer_km != null) form.odometer_km.value = keep.odometer_km;
+    if (keep?.note) form.note.value = keep.note;
     if (preset.title) form.title.value = preset.title;
-      }
+  }
   if (!record) bindExpenseDraft(form, v, st, () => category, value => {
     category = value;
     $$("[data-cat]", form).forEach(b => b.classList.toggle("on", b.dataset.cat === category));
@@ -1339,8 +1381,16 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   ctx.setFoot(String(html`${!record ? html`<button type="button" class="btn btn-ghost" data-again>${state.offlineOnly ? "存到本机并再记" : "保存并再记"}</button>` : ""}
     <button type="button" class="btn btn-primary grow" data-save>${raw(icon("check", 18))}${state.offlineOnly ? "保存到本机" : st.queuedItem ? "保存并重试" : "保存"}</button>`));
   const submitExpense = async (again, btn) => {
+    if (st.submitting) return;
     const err = $(".form-error", form);
     if (state.user?.id !== st.ownerId) { err.textContent = "账号已切换，未提交"; return; }
+    if (!form.occurred_at.value) { err.textContent = "请选择记录时间"; return; }
+    if (category === "insurance" && form.period_start.value && form.period_end.value && form.period_end.value < form.period_start.value) {
+      err.textContent = "保险止期不能早于起期"; return;
+    }
+    if (category === "insurance" && $$("[data-ins]", form).some(i => i.value.trim() !== "" && (toNum(i.value) == null || toNum(i.value) < 0))) {
+      err.textContent = "请检查险种金额，每项须为非负数"; return;
+    }
     const amt = evalAmount(form.amount.value);
     if (amt == null || amt < 0) {
       err.textContent = "请填写金额";
@@ -1357,27 +1407,20 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
       note: form.note.value.trim(),
       period_start: category === "insurance" ? form.period_start.value || null : null,
       period_end: category === "insurance" ? form.period_end.value || null : null,
-      sub_items: category === "insurance" ? $$("[data-ins]", form).filter((i) => toNum(i.value)).map((i) => ({ name: i.dataset.ins, cents: Math.round(toNum(i.value) * 100) })) : [],
+      sub_items: category === "insurance" ? $$("[data-ins]", form).filter((i) => i.value.trim() !== "").map((i) => ({ name: i.dataset.ins, cents: Math.round(toNum(i.value) * 100) })) : [],
     };
     if (record) body.version = record.version;
     else body.client_id = (st.clientId ??= uuid());
-    setLoading(btn, true);
+    submitting(form, ctx, st, btn, true);
+    const clearDraft = record ? () => {} : draftReceipt(v, st);
     try {
       if (st.queuedItem) { await saveQueued(st, body); ctx.close(true); return; }
-      let res;
-      try {
-        res = await api(record ? `/api/expenses/${record.id}` : "/api/expenses", { method: record ? "PUT" : "POST", body, headers: { "X-Voltane-Account": String(st.ownerId) } });
-      } catch (ex) {
-        if (ex.status === 0 && !record) {
-          enqueue({ url: "/api/expenses", body, label: "费用", vehicle_id: v.id }, st.ownerId);
-          store.del(draftKey(v, st));
-          finishLocalSave(ctx, "expense", v, again);
-          return;
-        }
-        throw ex;
-      }
-      if (!record) store.del(draftKey(v, st));
-      if (again) {
+      const outcome = await submitEntry("/api/expenses", body, st.ownerId, "费用", record?.id);
+      if (state.user?.id !== st.ownerId) return;
+      clearDraft();
+      if (outcome.local) { finishLocalSave(ctx, "expense", v, again, outcome.message); return; }
+      const res = outcome.result;
+      if (again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing")) {
         ctx.close(true);
         setTimeout(() => openRecordForm({ kind: "expense", vehicle: v }), 220);
       } else ctx.close(true);
@@ -1387,15 +1430,17 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
       for (const s of res.suggest_complete || []) {
         const ok = await confirmDialog({ title: "顺手完成提醒？", message: `要把「${esc(s.title)}」标记为已完成，并按本次日期和里程顺延吗？`, ok: "完成并顺延" });
         if (ok) {
-          await api(`/api/reminders/${s.id}/complete`, { method: "POST", body: { done_at: body.occurred_at.slice(0, 10), odometer_km: body.odometer_km } });
-          toast(`「${s.title}」已顺延`);
-          emit("data-changed");
+          try {
+            await api(`/api/reminders/${s.id}/complete`, { method: "POST", headers: { "X-Voltane-Account": String(st.ownerId) }, body: { done_at: body.occurred_at.slice(0, 10), odometer_km: body.odometer_km } });
+            toast(`「${s.title}」已顺延`);
+            emit("data-changed");
+          } catch (e) { toast("费用已保存，提醒顺延未确认", { error: true, sub: e.message }); }
         }
       }
     } catch (ex) {
       err.textContent = ex.message;
     } finally {
-      setLoading(btn, false);
+      submitting(form, ctx, st, btn, false);
     }
   };
   $("[data-save]", ctx.foot).onclick = (e) => submitExpense(false, e.currentTarget);

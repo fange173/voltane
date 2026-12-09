@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -53,6 +53,12 @@ class ExpenseIn(BaseModel):
         if v not in EXPENSE_CATEGORIES:
             raise ValueError("费用分类不正确")
         return v
+
+    @model_validator(mode="after")
+    def _period_order(self):
+        if self.category == "insurance" and self.period_start and self.period_end and self.period_end < self.period_start:
+            raise ValueError("保险止期不能早于起期")
+        return self
 
 
 def _apply_expense(e: Expense, body: ExpenseIn) -> None:
@@ -116,6 +122,9 @@ def create_expense(body: ExpenseIn, user: User = Depends(get_current_user), db: 
         if exist:
             if exist.vehicle_id != v.id or exist.created_by != user.id:
                 raise HTTPException(409, "client_id 冲突")
+            if exist.deleted_at:
+                raise HTTPException(409, detail={"code": "entry_deleted",
+                    "message": "同编号费用已在回收站，未重新入账。请核对后再处理。"})
             return {"expense": expense_dict(exist), "replayed": True}
     e = Expense(vehicle_id=v.id, created_by=user.id, updated_by=user.id, client_id=body.client_id)
     _apply_expense(e, body)

@@ -102,12 +102,27 @@ export function bindRows(root) {
         .then((yes) => yes && confirmDuplicate(id, uid, snapshot)).catch(toastError);
       return;
     }
+    if (r?.classList?.contains("pending")) {
+      import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
+      return;
+    }
     if (!r || !r.dataset.id) return;
     openDetail(r.dataset.type, +r.dataset.id);
   });
 }
 
 /* ---------- 时间线页 ---------- */
+
+export function localTimelineRows(entries, vehicleId, filter, query) {
+  return entries.filter((x) => x.vehicle_id === vehicleId).map((x) => ({
+    ...x.body, type: x.url.includes("expenses") ? "expense" : "record", pending: true, duplicate: x.duplicate, error: x.error, id: null,
+  })).filter(row => {
+    const type = row.type === "expense" ? "expense" : row.kind;
+    if (filter && filter !== "mine" && filter !== type) return false;
+    const fields = row.type === "expense" ? [row.note, row.title, row.vendor] : [row.note, row.place_name];
+    return !query || fields.some(value => value?.toLowerCase().includes(query.toLowerCase()));
+  });
+}
 
 const ESTIMATED_ODO = "estimated_odometer";
 const FILTERS = [
@@ -208,18 +223,33 @@ export async function recordsPage({ query: routeQuery } = {}) {
       }
     }
   };
+  const appendFeedback = localUnreadable => {
+    if (localUnreadable) {
+      const note = document.createElement("p");
+      note.className = "callout warn";
+      note.textContent = "无法读取本机待同步记录，下方只显示服务器结果。请勿清除网站数据。";
+      list.prepend(note);
+    }
+    if (!remoteError) return;
+    const retry = document.createElement("button");
+    retry.className = "btn btn-block btn-ghost";
+    retry.textContent = next ? "重试加载下一页" : "重试读取服务器记录";
+    retry.onclick = () => { retry.disabled = true; load(!next); };
+    list.appendChild(retry);
+  };
   const draw = () => {
     if (!list.isConnected || !items) return;
-    const pend = filter ? [] : pending().filter((x) => x.vehicle_id === v.id).map((x) => ({
-      ...x.body, type: x.url.includes("expenses") ? "expense" : "record", pending: true, duplicate: x.duplicate, error: x.error, id: null,
-    }));
-    const all = pend.concat(items);
+    let entries = [], localUnreadable = false;
+    try { entries = pending(); } catch { localUnreadable = true; }
+    const pend = localTimelineRows(entries, v.id, filter, query);
+    const all = pend.concat(items).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
     if (!all.length) {
       list.innerHTML = String(emptyState({
         ico: "list",
         title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
         text: remoteError ? "本机待同步记录仍可从上方入口查看" : filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
       }));
+      appendFeedback(localUnreadable);
       return;
     }
     const groups = new Map();
@@ -233,7 +263,8 @@ export async function recordsPage({ query: routeQuery } = {}) {
         <div class="month-head"><b>${m.replace("-", " 年 ")} 月</b><span>${monthSummary(arr, monthKm[m], { partial: Boolean(filter || query || next) })}</span></div>
         <div class="card flush list">${arr.map((it) => itemRow(it))}</div>
       </section>`)}
-      ${next ? html`<button class="btn btn-block btn-ghost" id="more">加载更多</button>` : html`<p class="end-mark">— 共 ${all.length} 条 —</p>`}`);
+      ${remoteError ? "" : next ? html`<button class="btn btn-block btn-ghost" id="more">加载更多</button>` : html`<p class="end-mark">— ${pend.length ? "服务器 " + items.length + " 条 · 本机待同步 " + pend.length + " 条" : "共 " + all.length + " 条"} —</p>`}`);
+    appendFeedback(localUnreadable);
     $("#more", list)?.addEventListener("click", (e) => {
       e.currentTarget.disabled = true;
       load();
@@ -256,8 +287,8 @@ export function monthSummary(arr, mk, { partial = false } = {}) {
   let kwh = 0;
   const odos = [];
   for (const it of arr) {
-    if (it.odometer_km != null && !it.odometer_estimated) odos.push(it.odometer_km);
     if (it.pending || it.status === "in_progress") continue;
+    if (it.odometer_km != null && !it.odometer_estimated) odos.push(it.odometer_km);
     if (it.type === "expense" || it.kind === "fuel" || it.kind === "charge") {
       if (it.amount_cents == null) missing++;
       else {

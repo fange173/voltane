@@ -16,9 +16,21 @@ test('VT-012: month subtotal distinguishes unknown, zero, fees and ongoing charg
   const snap = { kind: 'snapshot' };
   assert.equal(monthSummary([charge(null), charge(null), snap]), '金额未填 · 20kWh');
   assert.equal(monthSummary([charge(0), charge(0)]), '¥0.00 · 20kWh');
+  assert.equal(monthSummary([{...snap,odometer_km:1000},{...snap,odometer_km:1100},
+    {...snap,odometer_km:5000,pending:true},{...charge(700,'in_progress'),odometer_km:7000}]), '100km');
   assert.equal(monthSummary([charge(1250), charge(null)]), '已知 ¥12.50，1 笔未填 · 20kWh');
   assert.equal(monthSummary([{ kind: 'fuel', amount_cents: 7500, extra_fee_cents: 100, fuel_liters: 11 }]), '¥76.00 · 11L');
   assert.equal(monthSummary([charge(1000), { type: 'expense', amount_cents: 800 }, charge(2000, 'in_progress')]), '¥18.00 · 10kWh');
+});
+
+test('待同步项按车辆、类型、记录人和关键词筛选，不混入服务器估算结果', async () => {
+  const { localTimelineRows } = await import('../app/static/js/records.js');
+  const entry = (vehicle_id, url, body) => ({vehicle_id,url,body:{vehicle_id,...body}});
+  const entries = [entry(1,'/api/records',{kind:'fuel',note:'油站 A'}), entry(1,'/api/expenses',{vendor:'店 B'}),entry(3,'/api/expenses',{vendor:'店 B'})];
+  assert.deepEqual(localTimelineRows(entries,1,'mine','店 b').map(r=>r.type),['expense']);
+  assert.deepEqual(localTimelineRows(entries,1,'charge',''),[]);
+  assert.deepEqual(localTimelineRows(entries,1,'estimated_odometer',''),[]);
+  assert.equal(localTimelineRows(entries,1,'fuel','油站')[0].pending,true);
 });
 
 test('VT-019: tariff respects midnight and fractional minutes', async () => {

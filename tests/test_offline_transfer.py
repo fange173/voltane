@@ -94,6 +94,37 @@ def test_replay_checks_user_and_current_vehicle_permission(vehicle, make_user):
     assert not dump(c, v)["records"]
 
 
+@pytest.mark.parametrize(("endpoint", "key", "data"), [
+    ("records", "record", {"kind": "fuel", "fuel_liters": 10}),
+    ("expenses", "expense", {"category": "parking", "amount_cents": 300}),
+])
+def test_replay_never_confirms_a_deleted_entry(vehicle, endpoint, key, data):
+    c = vehicle
+    url = f"/api/{endpoint}"
+    body = dict(data, vehicle_id=c.vid, occurred_at="2099-04-13T08:12", client_id="gltest-" + token_urlsafe(12))
+    created = c.post(url, json=body)
+    assert created.status_code == 200
+    rid = created.json()[key]["id"]
+    assert c.post(url, json=body).json()["replayed"] is True
+    assert c.delete(f"{url}/{rid}").status_code == 200
+    rejected = c.post(url, json=body)
+    assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "entry_deleted"
+    assert c.get(f"{url}/{rid}").status_code == 404
+    assert c.post(f"{url}/{rid}/restore").status_code == 200
+    replay = c.post(url, json=body).json()
+    assert replay["replayed"] and replay[key]["id"] == rid
+
+
+def test_insurance_dates_are_optional_but_must_be_ordered(vehicle):
+    c = vehicle
+    body = {"vehicle_id": c.vid, "occurred_at": "2099-04-13T08:12", "category": "insurance", "amount_cents": 800}
+    invalid = c.post("/api/expenses", json={**body, "period_start": "2099-05-01", "period_end": "2099-04-30"})
+    assert invalid.status_code == 422 and "止期不能早于起期" in invalid.text
+    good = c.post("/api/expenses", json=body).json()
+    assert good["expense"]["period_end"] is None and good["insurance_reminder"] is None
+    assert len(dump(c, c.vid)["expenses"]) == 1
+
+
 def test_signing_key_required(monkeypatch):
     for value in ("", "short", "change-me-to-a-long-random-secret"):
         monkeypatch.setattr(auth, "SECRET_KEY", value)

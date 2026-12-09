@@ -162,16 +162,24 @@ export function toast(text, { sub = "", action = null, actions = null, error = f
   el.innerHTML = `<div class="t-body">${esc(text)}${sub ? `<small>${esc(sub)}</small>` : ""}</div>
     ${acts.map((a, i) => `<button class="t-act" data-i="${i}">${esc(a.label)}</button>`).join("")}`;
   toastRoot.appendChild(el);
+  let leaving = false;
   const remove = () => {
+    if (leaving) return;
+    leaving = true;
+    clearTimeout(t);
+    el.inert = true;
     el.classList.add("out");
     setTimeout(() => el.remove(), 200);
   };
   const t = setTimeout(remove, acts.length ? Math.max(ms, 6000) : ms);
   el.querySelectorAll(".t-act").forEach((b) => {
-    b.onclick = () => {
+    b.onclick = async () => {
+      if (el.inert) return;
+      el.inert = true;
       clearTimeout(t);
       remove();
-      acts[+b.dataset.i].onClick();
+      try { await acts[+b.dataset.i].onClick(); }
+      catch (err) { toastError(err); }
     };
   });
   return remove;
