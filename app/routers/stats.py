@@ -623,7 +623,9 @@ def yearly_report(vehicle_id: int, year: Optional[int] = None, user: User = Depe
     best = max(months, key=lambda x: x["mileage"]) if months else None
     lo = datetime.combine(d0, datetime.min.time())
     hi = datetime.combine(d1 + timedelta(days=1), datetime.min.time())
+    # 零元费用和零元补能是真实活动，但不是“最大一笔支出”。
     top_exp = db.scalar(select(Expense).where(Expense.vehicle_id == v.id, Expense.deleted_at.is_(None),
+                                              Expense.amount_cents > 0,
                                               Expense.occurred_at >= lo, Expense.occurred_at < hi)
                         .order_by(Expense.amount_cents.desc()).limit(1))
     is_energy = Record.kind.in_(("fuel", "charge"))
@@ -632,7 +634,7 @@ def yearly_report(vehicle_id: int, year: Optional[int] = None, user: User = Depe
     top_row = db.execute(select(Record, rec_paid).where(
         Record.vehicle_id == v.id, Record.deleted_at.is_(None), Record.status == "done",
         Record.occurred_at >= lo, Record.occurred_at < hi,
-        (is_energy & Record.amount_cents.is_not(None)) | (~is_energy & (Record.extra_fee_cents > 0)),
+        (is_energy & Record.amount_cents.is_not(None)) | (~is_energy & (Record.extra_fee_cents > 0)), rec_paid > 0,
     ).order_by(rec_paid.desc(), Record.id.desc()).limit(1)).first()
     top = None
     if top_exp and (not top_row or top_exp.amount_cents >= top_row[1]):
@@ -642,6 +644,11 @@ def yearly_report(vehicle_id: int, year: Optional[int] = None, user: User = Depe
     years = {year} | {r.ts.year for r in led.records} | {e.ts.year for e in exps}
     for summary in led.summaries:
         years.update(range(summary.start.year, summary.end.year + 1))
-    return {"year": year, "report": rep, "months": months,
+    # A zero-amount expense or a snapshot is still activity, not an empty year.
+    has_activity = (any(d0 <= row.ts.date() <= d1 for row in led.records)
+                    or any(d0 <= row.ts.date() <= d1 for row in exps)
+                    or any(s.start <= d1 and s.end >= d0 for s in led.summaries)
+                    or bool(rep["mileage"] or rep["total_cents"]))
+    return {"year": year, "report": rep, "months": months, "has_activity": has_activity,
             "best_month": best if best and best["mileage"] > 0 else None, "top_item": top,
             "years": sorted(years)}

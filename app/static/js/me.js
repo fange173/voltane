@@ -1,8 +1,8 @@
 /* me.js — 我的：个人设置、常用地点、加入车辆、数据（导入导出、回收站）、管理后台 */
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
-import { onLeave, refreshChrome, resetView, setNav, setTitle, view } from "./shell.js";
-import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, currentVehicle, emit, forgetOffline, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
+import { listen, onLeave, refreshChrome, resetView, setNav, setTitle, view } from "./shell.js";
+import { CHARGE_LABEL, EXPENSE_LABEL, PLACE_KIND, applyTheme, lastOffline, currentVehicle, emit, forgetOffline, gradeLabel, loadVehicles, pref, savePref, setVehicle, state } from "./state.js";
 import { itemRow } from "./list-rows.js";
 import { avatar, bindSegmented, confirmDialog, emptyState, promptDialog, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
 import { $, $$, api, esc, fmtDate, html, money, num, raw, toNum } from "./util.js";
@@ -45,7 +45,7 @@ export function mePage() {
       <button class="list-item" id="me-logout"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出登录</span></button>
       <button class="list-item" id="me-logout-all"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出所有设备</span></button>
     </div>
-    <p class="end-mark">油电簿 Voltane · 一车两能，一本算清</p>`);
+    <details class="card audit-fold" id="pwa-info"><summary>主屏与离线</summary><p class="small" data-pwa-ready role="status"></p><p class="tiny muted" data-pwa-install></p></details>`);
   bindSegmented($("#theme-seg", el), (t) => {
     savePref("theme", t);
     applyTheme(t);
@@ -56,6 +56,27 @@ export function mePage() {
     setVehicle(+b.dataset.vid);
     navigate("/vehicle");
   }));
+  const info=$("#pwa-info",el);
+  const sw = "serviceWorker" in navigator && window.isSecureContext ? navigator.serviceWorker : null;
+  const updatePwa = async () => {
+    if (!info.open || !info.isConnected) return;
+    const ready=info.querySelector("[data-pwa-ready]");
+    const install=info.querySelector("[data-pwa-install]");
+    const standalone=matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+    install.textContent=standalone ? "已从主屏打开。" : /iPhone|iPad/i.test(navigator.userAgent) ? "在 Safari 中点「分享 → 添加到主屏幕」。" : "可在浏览器菜单选择「安装应用」或「添加到主屏幕」。";
+    if (!sw) {ready.textContent="离线启动不可用。请使用 HTTPS 或 localhost。"; return;}
+    try {
+      const reg=await sw.getRegistration();
+      if (!info.isConnected || u !== state.user) return;
+      const ctx=lastOffline();
+      if (!ctx || ctx.user.id!==u.id || !ctx.vehicles.length) ready.textContent="当前账号没有可离线记账的车辆。";
+      else if(reg?.active?.state==="activated" && sw.controller) ready.textContent="本机已准备好离线记账。";
+      else ready.textContent="离线入口尚未就绪；保持联网后重开检查。";
+    } catch { if(info.isConnected)ready.textContent="无法确认本机离线状态。"; }
+  };
+  info.addEventListener("toggle",updatePwa);
+  sw?.addEventListener("controllerchange",updatePwa);
+  onLeave(()=>sw?.removeEventListener("controllerchange",updatePwa));
   $("#me-outbox", el).onclick = () => import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
   $("#me-edit", el).onclick = () => editProfile();
   $("#me-pwd", el).onclick = () => changePassword();
@@ -143,23 +164,29 @@ export async function joinPage({ params }) {
   const el = view();
   el.innerHTML = String(html`<div class="card join-card stack">
     <div class="ico brand" style="width:56px;height:56px">${raw(icon("key", 26))}</div>
-    <h2>用邀请码加入家人的车</h2><p class="muted small">让车主在「车辆 → 成员 → 邀请」里生成邀请码，加入后可以一起记录和查看。</p>
+    <label for="code">车辆邀请码</label><details class="audit-fold"><summary>没有邀请码？</summary><p class="small muted">请车主在「车辆 → 成员」生成邀请。</p></details>
     <input class="input code-input num" id="code" maxlength="8" placeholder="8 位邀请码" value="${params.code || ""}" autocapitalize="characters">
-    <div id="preview"></div><div class="form-error"></div>
+    <div id="preview"></div><div class="form-error" role="alert"></div>
     <button class="btn btn-primary btn-block" id="join">加入</button></div>`);
   const code = $("#code");
   const preview = async () => {
-    const c = code.value.trim().toUpperCase();
-    if (c.length !== 8) return ($("#preview").innerHTML = "");
+    const c = code.value.trim().toUpperCase(), box = $("#preview",el), join = $("#join",el);
+    join.disabled = true;
+    box.replaceChildren();
+    const active = () => code.isConnected && code.value.trim().toUpperCase()===c;
+    if (c.length !== 8) return;
     try {
       const p = await api(`/api/invites/${c}`);
-      $("#preview").innerHTML = String(html`<div class="callout">${raw(icon("car", 18))}<span><b>${p.inviter}</b> 邀请你以「${p.role_label}」加入「${p.vehicle_name}」</span></div>`);
+      if (!active()) return;
+      box.innerHTML = String(html`<div class="callout">${raw(icon("car", 18))}<span><b>${p.inviter}</b> 邀请你以「${p.role_label}」加入「${p.vehicle_name}」</span></div>`);
+      join.disabled = false;
     } catch (e) {
-      $("#preview").innerHTML = String(html`<div class="callout warn">${e.message}</div>`);
+      if (!active()) return;
+      box.innerHTML = String(html`<div class="callout warn">${e.message}</div>`);
     }
   };
   code.addEventListener("input", preview);
-  if (params.code) preview();
+  preview();
   $("#join").onclick = async (e) => {
     setLoading(e.currentTarget, true);
     try {
@@ -204,7 +231,7 @@ export async function placesPage() {
       groups.get(k).push(p);
     }
     const dupGroup = [...groups.values()].find((g) => g.length > 1) || null;
-    el.innerHTML = String(html`<div class="row between toolbar"><p class="muted small grow">记录时可以一键选择；家充桩设置峰谷电价后会自动算金额。</p>
+    el.innerHTML = String(html`<div class="row between toolbar"><span class="grow"></span>
       <button class="btn btn-primary btn-sm" id="pl-add">${raw(icon("plus", 16))}添加</button></div>
       ${dupGroup ? html`<div class="dup-banner">${raw(icon("warning", 18))}<span class="grow">发现疑似重复地点「${dupGroup[0].name}」（含全角/半角差异）</span><button class="btn btn-sm btn-soft" id="pl-dup-merge">一键合并</button></div>` : ""}
       ${list.length ? html`<div class="card flush list">${list.map((p) => html`<button class="list-item ${p.is_hidden ? "dim" : ""}" data-id="${p.id}">
@@ -212,7 +239,7 @@ export async function placesPage() {
         <span class="grow">${p.name} ${p.is_hidden ? html`<span class="badge">已隐藏</span>` : ""}${p.shared ? "" : html` <span class="badge">仅自己</span>`}
           <div class="tiny muted">${PLACE_KIND[p.kind]}${p.tou_tariff.length ? ` · 峰谷电价 ${p.tou_tariff.length} 段` : p.last_unit_price ? ` · 上次 ¥${p.last_unit_price}` : ""} · 用过 ${p.use_count} 次</div></span>${raw(icon("right", 16))}</button>`)}</div>
         ${list.length > 1 ? html`<button class="btn btn-ghost btn-block" id="pl-merge" style="margin-top:10px">${raw(icon("copy", 16))}合并重复的地点</button>` : ""}`
-        : emptyState({ ico: "pin", title: "还没有常用地点", text: "记录时输入过两次的地点会提示保存；也可以在这里先添加家里的充电桩" })}`);
+        : emptyState({ ico: "pin", title: "还没有常用地点", text: "添加常用地点；家充桩可设置峰谷电价。" })}`);
     $("#pl-add", el).onclick = () => placeSheet(null, v, load);
     $("#pl-merge", el)?.addEventListener("click", () => mergeSheet(list, load));
     $("#pl-dup-merge", el)?.addEventListener("click", () => mergeSheet(list, load, dupGroup));
@@ -326,12 +353,63 @@ export async function dataPage() {
       <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=expenses_csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">费用 CSV</span></a>
       <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=json" download><span class="ico sm brand">${raw(icon("download", 16))}</span><span class="grow">单车 JSON<div class="tiny muted">记录、署名、费用、汇总、提醒及区间标记；不替代整库备份</div></span></a>
     </div>
-    ${v.role === "owner" ? html`<div class="section-title"><span>导入到「${v.name}」</span></div>
-      <div class="card stack"><p class="small muted">支持本应用导出的 JSON。导入的记录会标记「补录」，整批可以撤销。</p>
+    ${v.role === "owner" && !v.is_archived ? html`<div class="section-title"><span>导入到「${v.name}」</span></div>
+      <div class="card stack"><p class="small muted">仅支持单车 JSON。导入后可按批撤销。</p>
         <label class="file-drop" id="imp-drop"><span class="ico sm brand">${raw(icon("upload", 16))}</span><span class="grow" id="imp-label">点击选择备份 JSON 文件</span><input type="file" accept=".json,application/json" id="imp-file"></label>
         <button class="btn btn-primary" id="imp-go">${raw(icon("upload", 18))}导入</button><div class="form-error"></div></div>` : ""}
+    ${v.role === "owner" ? html`<section class="stack" data-import-receipts aria-label="导入批次"></section>` : ""}
     <div class="section-title"><span>回收站</span><span class="tiny">保留 30 天</span></div>
     <div id="trash">${skeleton(2, 56)}</div>`);
+  const owner = state.user;
+  const headers = {"X-Voltane-Account": String(owner.id)};
+  const receipts = $("[data-import-receipts]", el);
+  const trash = $("#trash", el);
+  const live = () => trash.isConnected && state.user === owner && currentVehicle()?.id === v.id;
+  listen("vehicle-changed", dataPage);
+  let receiptRequest = 0;
+  async function loadReceipts(offset = 0) {
+    if (!receipts || !live()) return;
+    const request = ++receiptRequest;
+    try {
+      const page = await api(`/api/import/batches?vehicle_id=${v.id}&offset=${offset}`, { headers });
+      if (!live() || request !== receiptRequest) return;
+      if (!page.items.length && offset) return loadReceipts(0);
+      receipts.innerHTML = String(html`${page.items.length ? html`<div class="section-title"><span>可核对的导入批次</span></div>
+        <div class="card stack">${page.items.map(r => {
+          const counts = [["记录",r.records],["费用",r.expenses],["汇总",r.summaries],["提醒",r.reminders],["区间标记",r.segment_marks]]
+            .filter(([,n]) => n).map(([label,n]) => label + " " + n).join(" · ");
+          return html`<details class="audit-fold"><summary>${r.created_at ? fmtDate(new Date(r.created_at), {time:true,year:true}) : "历史导入"} · ${r.batch.slice(-6)}</summary>
+            <p class="small muted">${counts}</p>${!v.is_archived ? html`<button class="btn btn-sm" data-undo="${r.batch}">撤销本批</button>` : ""}</details>`;
+        })}</div>` : ""}
+        ${offset || page.next_offset != null ? html`<div class="row">
+          ${offset ? html`<button class="btn btn-sm" data-offset="${Math.max(0,offset-12)}">上一页</button>` : ""}
+          ${page.next_offset != null ? html`<button class="btn btn-sm" data-offset="${page.next_offset}">下一页</button>` : ""}</div>` : ""}`);
+      receipts.onclick = async e => {
+        if (!live()) return;
+        const pager = e.target.closest("[data-offset]");
+        if (pager) return loadReceipts(Number(pager.dataset.offset));
+        const b = e.target.closest("[data-undo]");
+        if (!b) return;
+        const batch = b.dataset.undo;
+        const ok = await confirmDialog({title:"撤销这批导入？", message:esc(v.name) + " · 批次 " + esc(batch.slice(-6)) + "。已修改的项目会保留。", ok:"撤销本批", danger:true});
+        if (!ok || !live() || !b.isConnected) return;
+        setLoading(b,true);
+        try {
+          const undone = await api(`/api/import/${encodeURIComponent(batch)}?vehicle_id=${v.id}`, {method:"DELETE",headers});
+          emit("data-changed");
+          if (!live()) return;
+          toast(undone.skipped ? `已撤销未变动项，${undone.skipped} 项已变更或不存在` : "已撤销本批");
+          await loadReceipts(offset);
+        } catch (error) { if (live()) toastError(error); }
+        finally { setLoading(b,false); }
+      };
+    } catch (error) {
+      if (!live() || request !== receiptRequest) return;
+      receipts.innerHTML = String(html`<div class="callout warn">${error.message}<button class="btn btn-sm" data-retry>重试读取批次</button></div>`);
+      receipts.onclick = e => { if(e.target.closest("[data-retry]")) loadReceipts(offset); };
+    }
+  }
+  loadReceipts();
   $("#imp-file", el)?.addEventListener("change", (e) => {
     const f = e.target.files[0];
     $("#imp-drop", el)?.classList.toggle("has", !!f);
@@ -346,24 +424,26 @@ export async function dataPage() {
     const button = e.currentTarget;
     setLoading(button, true);
     try {
-      const r = await api(`/api/import?vehicle_id=${v.id}`, { method: "POST", form: fd });
+      const r = await api(`/api/import?vehicle_id=${v.id}`, { method: "POST", form: fd, headers });
       emit("data-changed");
-      toast(`已导入 ${r.records} 条记录、${r.expenses} 笔费用、${r.summaries} 个汇总、${r.reminders} 个提醒、${r.segment_marks || 0} 个区间标记`, { action: { label: "撤销", onClick: async () => {
-        try {
-          const undo = await api(`/api/import/${r.batch}?vehicle_id=${v.id}`, { method: "DELETE" });
-          emit("data-changed");
-          toast(undo.skipped ? `已撤销未变动项，${undo.skipped} 项已变更或不存在，未处理` : "已撤销导入");
-        } catch (error) { toastError(error); }
-      } } });
+      if (!live()) return;
+      $("#imp-file",el).value = "";
+      $("#imp-file",el).dispatchEvent(new Event("change"));
+      $(".form-error",el).textContent = "";
+      toast("已导入 · 批次 " + r.batch.slice(-6));
+      await loadReceipts(0);
     } catch (ex) {
-      $(".form-error", el).textContent = ex.message;
+      if (live()) $(".form-error", el).textContent = ex.message;
     } finally {
       setLoading(button, false);
     }
   });
   const loadTrash = async () => {
-    const items = await api(`/api/trash?vehicle_id=${v.id}`);
-    const box = $("#trash", el);
+    let items;
+    try { items = await api(`/api/trash?vehicle_id=${v.id}`, {headers}); }
+    catch (e) { if (live()) trash.textContent = e.message; return; }
+    if (!live()) return;
+    const box = trash;
     box.innerHTML = String(items.length ? html`<div class="card flush list">${items.map((it) => html`<div class="trash-row">${itemRow(it)}<button class="btn btn-sm btn-soft" data-restore="${it.type}:${it.id}">恢复</button></div>`)}</div>`
       : html`<div class="card"><p class="small muted">回收站是空的</p></div>`);
     box.onclick = async (e) => {

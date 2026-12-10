@@ -89,6 +89,7 @@ function bindFastNav(nav) {
     ind?.classList.remove("dragging");
     nav.style.removeProperty("--nav-x");
   };
+  const slots = () => [...nav.children].filter(c => !c.hidden && !c.classList.contains("nav-ind"));
   const activate = (el) => {
     if (!el) return;
     if (el.id === "fab") openQuickAdd();
@@ -127,7 +128,7 @@ function bindFastNav(nav) {
     }
     if (dragging) {
       const rect = nav.getBoundingClientRect();
-      const slotW = (rect.width - 10) / 5;
+      const slotW = (rect.width - 10) / slots().length;
       const relX = Math.max(0, Math.min(rect.width - 10 - slotW, e.touches[0].clientX - rect.left - 5 - slotW / 2));
       nav.style.setProperty("--nav-x", `${relX.toFixed(1)}px`);
     }
@@ -147,8 +148,9 @@ function bindFastNav(nav) {
       e.preventDefault();
       lastTouchAct = Date.now();
       const rect = nav.getBoundingClientRect();
-      const idx = Math.max(0, Math.min(4, Math.floor(((t.clientX - rect.left - 5) / (rect.width - 10)) * 5)));
-      const slot = [...nav.children].filter((c) => !c.classList.contains("nav-ind"))[idx];
+      const items = slots();
+      const idx = Math.max(0, Math.min(items.length - 1, Math.floor(((t.clientX - rect.left - 5) / (rect.width - 10)) * items.length)));
+      const slot = items[idx];
       if (slot && slot.classList.contains("nav-item")) activate(slot);
       return;
     }
@@ -274,6 +276,10 @@ function navItem(n) {
 export function refreshChrome() {
   if (!built) return;
   const v = currentVehicle();
+  const fab = $("#fab");
+  fab.hidden = !!v && !canEdit(v);
+  fab.setAttribute("aria-label", v ? "记一笔" : "添加车辆");
+  $("#bottom-nav").toggleAttribute("data-readonly", fab.hidden);
   const pill = $("#vpill");
   if (v) {
     pill.innerHTML = String(html`${vehicleDot(v)}<span class="ellipsis">${v.name}</span>${v.plate ? html`<span class="v-plate">${plateTail(v.plate)}</span>` : ""}${state.vehicles.length > 1 ? raw(icon("down", 16)) : ""}`);
@@ -305,12 +311,16 @@ function renderSidebar() {
 }
 
 export function setNav(key) {
-  $$("#sidebar [data-nav]").forEach((a) => a.classList.toggle("on", a.dataset.nav === key));
+  const mark = (a, active) => {
+    a.classList.toggle("on", active);
+    if (active) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  };
+  $$("#sidebar [data-nav]").forEach(a => mark(a, a.dataset.nav === key));
   const bottomKey = key === "calendar" ? "stats" : key;
   const nav = $("#bottom-nav");
   if (!nav) return;
-  $$("[data-nav]", nav).forEach((a) => a.classList.toggle("on", a.dataset.nav === bottomKey));
-  const idx = [...nav.children].filter((c) => !c.classList.contains("nav-ind")).findIndex((c) => c.classList.contains("on"));
+  $$("[data-nav]", nav).forEach(a => mark(a, a.dataset.nav === bottomKey));
+  const idx = [...nav.children].filter(c => !c.hidden && !c.classList.contains("nav-ind")).findIndex((c) => c.classList.contains("on"));
   if (idx < 0) delete nav.dataset.idx;
   else if (String(idx) !== nav.dataset.idx) {
     nav.dataset.idx = idx;
@@ -359,6 +369,7 @@ export function resetView() {
   void el.offsetWidth;
   el.style.animation = "";
   window.scrollTo(0, 0);
+  $("#topbar")?.classList.toggle("scrolled", window.scrollY > 4);
   setAside(null);
 }
 

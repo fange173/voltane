@@ -13,7 +13,7 @@ function fakeEl() {
   return {
     addEventListener: noop, removeEventListener: noop, classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
     style: {}, dataset: {}, value: "", checked: false, textContent: "", innerHTML: "", insertAdjacentHTML: noop,
-    appendChild: noop, append: noop, remove: noop, setAttribute: noop, removeAttribute: noop, getAttribute: () => null, closest: () => null,
+    appendChild: noop, append: noop, prepend: noop, replaceChildren:noop, toggleAttribute:noop, remove: noop, setAttribute: noop, removeAttribute: noop, getAttribute: () => null, closest: () => null,
     querySelector: () => fakeEl(), querySelectorAll: () => [], focus: noop, getBoundingClientRect: () => ({ left: 0, top: 0 }),
   };
 }
@@ -72,7 +72,7 @@ async function renderHome(latest, overview = {}) {
   return nodes.get("#view").innerHTML;
 }
 let page = await renderHome({ combined, fuel: missing, elec: missing });
-for (const text of ["综合能耗", "覆盖 123 km", "B ·", "油耗趋势", "电耗趋势", "电耗 ÷ 9.5", "本期实付", "每公里总成本"]) assert.ok(page.includes(text), text);
+for (const text of ["折合油耗", "覆盖 123 km", "B ·", "<summary>计算依据</summary>", "电耗 ÷ 9.5", "本期实付", "每公里总成本"]) assert.ok(page.includes(text), text);
 assert.doesNotMatch(page, /满到满精算|近 10 段|<a\b[^>]*class="card hero"/);
 page = await renderHome({ combined, fuel: missing, elec: missing }, {
   spark: {
@@ -80,10 +80,11 @@ page = await renderHome({ combined, fuel: missing, elec: missing }, {
     elec: [{ per100: 14.1, quality: "A", ts: "2026-11-01T10:00" }, { per100: 15.2, quality: "A", ts: "2026-11-22T10:00" }],
   },
 });
-assert.ok(page.includes("油耗趋势"));
-assert.ok(page.includes("电耗趋势"));
+assert.doesNotMatch(page, /class="hero-sparks"/);
+assert.ok(page.includes('href="/stats/energy"'));
 page = await renderHome({ combined: { ...combined, scope: "ledger", quality: "C" }, fuel: rough, elec: missing });
-assert.match(page, /综合粗估/);
+assert.match(page, /折合油耗/);
+assert.match(page, /C · 粗略/);
 page = await renderHome({ combined: { ...combined, equiv_per100: null }, fuel: rough, elec: missing });
 assert.match(page, /油耗粗估/);
 assert.match(page, /截至 .*01-20/);

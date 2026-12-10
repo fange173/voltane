@@ -1,5 +1,7 @@
 /* router.js — History API 路由：path → 视图渲染函数 */
 
+import { navigateAfterSheets } from "./ui.js";
+
 const routes = [];
 let notFound = null;
 let current = null;
@@ -29,6 +31,10 @@ export function match(path) {
 }
 
 export function navigate(path, { replace = false } = {}) {
+  return navigateAfterSheets(() => changeRoute(path, replace));
+}
+
+function changeRoute(path, replace) {
   if (path === location.pathname + location.search && !replace) {
     render();
     return;

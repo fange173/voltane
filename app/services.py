@@ -138,10 +138,10 @@ def load_ledger(db: Session, v: Vehicle) -> Ledger:
     return led
 
 
-def ledger_from_session(db: Session, v: Vehicle) -> Ledger:
+def ledger_from_session(db: Session, v: Vehicle, *, summaries: Optional[list[Summary]] = None) -> Ledger:
     """从当前事务重建账本；保存预览不应将未提交的数据放入共享缓存。"""
     rows = [r for r in active_records(db, v.id) if r.status == "done"]
-    sums = [summary_from_row(s) for s in active_summaries(db, v.id)]
+    sums = summaries if summaries is not None else [summary_from_row(s) for s in active_summaries(db, v.id)]
     marks = {
         (m.end_record_id, m.energy): Mark(m.tag, m.excluded, _segment_mark_start(m.note))
         for m in db.scalars(select(SegmentMark).where(SegmentMark.vehicle_id == v.id))

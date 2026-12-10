@@ -12,7 +12,7 @@ export function loginPage(onDone, { code = null } = {}) {
       <div class="field"><label for="lu">用户名</label><input class="input" id="lu" name="username" autocomplete="username" required></div>
       <div class="field"><label for="lp">密码</label><input class="input" id="lp" name="password" type="password" autocomplete="current-password" required></div>
       <label class="mini-check"><input type="checkbox" name="remember" checked> 记住登录（90 天）</label>
-      <div class="form-error"></div>
+      <div class="form-error" role="alert"></div>
       <button class="btn btn-primary btn-block" type="submit">登 录</button>
     </form>
     <p class="tiny muted" style="text-align:center">账号由管理员创建，或通过车主分享的邀请链接注册</p>
@@ -46,7 +46,7 @@ export function loginPage(onDone, { code = null } = {}) {
     }
   });
   if (code) inviteBox(code, onDone);
-  setTimeout(() => form.username?.focus(), 100);
+  if (!code && !matchMedia("(any-pointer: coarse)").matches) form.username?.focus();
 }
 
 async function inviteBox(code, onDone) {
@@ -60,12 +60,12 @@ async function inviteBox(code, onDone) {
   const box = $("#invite-box");
   box.innerHTML = String(html`<div class="callout" data-invitation></div>
     ${p.allow_signup ? html`<form class="card stack" id="signup-form" novalidate style="margin-bottom:12px">
-      <div class="field"><label>用户名</label><input class="input" name="username" autocomplete="username" placeholder="字母、数字、下划线"></div>
-      <div class="field"><label>昵称</label><input class="input" name="display_name" placeholder="家人怎么称呼你"></div>
-      <div class="field"><label>密码（至少 6 位）</label><input class="input" type="password" name="password" autocomplete="new-password"></div>
-      <div class="form-error"></div><button class="btn btn-primary btn-block" type="submit">注册并加入</button>
-      <p class="tiny muted" style="text-align:center">已有账号？在下面登录</p></form>` : ""}`);
-  const inviteHelp = p.allow_signup ? "已有账号请先登录，再点「加入」；没有账号可以直接注册。" : "请先登录，再点「加入」。";
+      <div class="field"><label for="invite-name">用户名</label><input id="invite-name" class="input" name="username" autocomplete="username" placeholder="字母、数字、下划线"></div>
+      <div class="field"><label for="invite-nick">昵称</label><input id="invite-nick" class="input" name="display_name" placeholder="家人怎么称呼你"></div>
+      <div class="field"><label for="invite-pass">密码（至少 6 位）</label><input id="invite-pass" class="input" type="password" name="password" autocomplete="new-password"></div>
+      <div class="form-error" role="alert"></div><button class="btn btn-primary btn-block" type="submit">注册并加入</button>
+      <a class="link-btn" href="#lu">已有账号？登录</a></form>` : ""}`);
+  const inviteHelp = p.allow_signup ? "" : "请先登录。";
   const invitation = $("[data-invitation]", box);
   invitation.innerHTML = icon("car", 18);
   const message = document.createElement("span");

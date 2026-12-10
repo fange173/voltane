@@ -1,5 +1,6 @@
 /* record-form.js — 加油 / 充电 / 状态快照 / 费用 表单
    自动推算规则（方案 4.10.3）：字段为空时才自动填，填了以用户为准；自动填的数量记入 estimated_fields。 */
+import { clearProblem, labelFields, showProblem, updateTimeLabel, wireAmountMode } from "./form-feedback.js";
 import { CATEGORY_ICON, icon } from "./icons.js";
 import { changePending, submitEntry, flush } from "./outbox.js";
 import {
@@ -7,6 +8,7 @@ import {
   EXPENSE_LABEL,
   FUEL_GRADES,
   SNAPSHOT_TAGS,
+  canEdit,
   currentVehicle,
   forgetVehicle,
   offlineCanEdit,
@@ -74,7 +76,7 @@ function gaugeField(name, label, v) {
   if (v.fuel_gauge_mode === "bars" && v.fuel_gauge_bars) {
     const n = v.fuel_gauge_bars;
     return html`<div class="field gauge-field" data-f="${name}" data-bars="${n}"><label>${label}<span class="lv-val num"></span></label>
-      <div class="bars">${Array.from({ length: n }, (_, i) => raw(`<button type="button" data-b="${i + 1}"></button>`))}</div>
+      <div class="bars">${Array.from({ length: n }, (_, i) => raw(`<button type="button" data-b="${i + 1}" aria-label="${i + 1} 格"></button>`))}</div>
       <input type="hidden" name="${name}"><span class="hint">点格子：亮了几格就点第几格，再点一次清除</span></div>`;
   }
   if (!v.tank_capacity_l) return levelField(name, label, { tone: "fuel" });
@@ -106,7 +108,7 @@ function placeChips(places, kind) {
   const geo = window.isSecureContext && "geolocation" in navigator;
   return html`<div class="field" data-f="place"><label>地点
       ${geo ? html`<button type="button" class="link-btn tiny" data-geo style="margin-left:auto">${raw(icon("pin", 14))} 定位</button>` : ""}</label>
-    <div class="chips" data-place-chips>
+    <div class="chips wrap" data-place-chips>
       <button type="button" class="chip sm on" data-v="">不记录</button>
       ${placeButtons(places, kind)}
       <button type="button" class="chip sm" data-v="__other">${raw(icon("plus", 14))}其他…</button>
@@ -114,23 +116,28 @@ function placeChips(places, kind) {
     <div class="place-save hidden"><button type="button" class="link-btn tiny" data-save-place></button></div></div>`;
 }
 
+function amountModeButton() {
+  return html`<button type="button" class="link-btn amount-mode" aria-pressed="false" data-amount-mode>用算式输入金额</button>`;
+}
+
 function timeField(value) {
-  return html`<div class="field" data-f="time"><label>时间</label>
+  return html`<details class="time-edit" data-f="time"><summary>时间 <time data-time-value>${fmtDate(value,{time:true})}</time><span>修改</span></summary>
     <div class="chips" data-time-chips>
       <button type="button" class="chip sm" data-t="now">现在</button>
       <button type="button" class="chip sm" data-t="h1">1 小时前</button>
       <button type="button" class="chip sm" data-t="morning">今天早上</button>
       <button type="button" class="chip sm" data-t="yesterday">昨天</button>
     </div>
-    <input class="input" type="datetime-local" name="occurred_at" value="${value}" max="${localISO(new Date(Date.now() + 86400000))}"></div>`;
+    <input class="input" aria-label="记录时间" type="datetime-local" name="occurred_at" value="${value}" max="${localISO(new Date(Date.now() + 86400000))}"></details>`;
 }
 
 function odoField() {
   return html`<div class="field" data-f="odo"><label>里程<span class="odo-delta muted tiny" style="margin-left:auto"></span></label>
     <div class="input-wrap"><input class="input num big-input" name="odometer_km" inputmode="numeric" placeholder="输入仪表盘总里程"><span class="unit">km</span></div>
     <div class="row wrap tiny">
-      <label class="mini-check"><input type="checkbox" name="trip_mode"> 填本次跑了多少公里（自动累加）</label>
-      <label class="mini-check"><input type="checkbox" name="odo_unknown"> 没看里程表（按前后记录推算）</label>
+      <label class="mini-check"><input type="checkbox" name="trip_mode"> 本次行驶</label>
+      <label class="mini-check"><input type="checkbox" name="odo_unknown"> 里程不详</label>
+      <span class="tiny muted" data-odo-unknown-hint hidden>按前后记录估算</span>
     </div></div>`;
 }
 
@@ -139,9 +146,9 @@ function moneyTriple(kind) {
   const p = kind === "fuel" ? "fuel_unit_price" : "charge_unit_price";
   return html`<div class="grid-3 triple">
     ${numField(q, kind === "fuel" ? "加油量" : "充电量", kind === "fuel" ? "L" : "kWh")}
-    ${numField("amount", "花费金额", "元", { mode: "text" })}
+    ${numField("amount", "实付金额", "元")}
     ${kind === "fuel" ? numField(p, "单价", "元/L") : html`<div class="field" data-f="${p}"><label>单价</label>
-      <div class="input-wrap"><input class="input num derived" name="${p}" readonly tabindex="-1" placeholder="自动计算"><span class="unit">元/度</span></div></div>`}
+      <div class="input-wrap"><input class="input num derived" name="${p}" readonly tabindex="-1" placeholder="自动"><span class="unit">元/度</span></div></div>`}
   </div>`;
 }
 
@@ -154,7 +161,10 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
   if (queuedItem) record = { ...queuedItem.body, type: queuedItem.url === "/api/expenses" ? "expense" : "record" };
   const v = vehicle || (record ? state.vehicles.find((x) => x.id === record.vehicle_id) : currentVehicle());
   if (!v) return;
-  if (state.offlineOnly && !offlineCanEdit(v.id)) { toast("请联网核对车辆权限后再记账"); return; }
+  if (state.offlineOnly ? !offlineCanEdit(v.id) : !canEdit(state.vehicles.find(car => car.id === v.id) || null)) {
+    toast(state.offlineOnly ? "请联网核对车辆权限后再记账" : "当前车辆只能查看");
+    return;
+  }
   if (record) kind = record.type === "expense" ? "expense" : record.kind;
   const isEdit = !!record;
   const kinds = [v.has_fuel && "fuel", v.has_elec && "charge", "snapshot", "expense"].filter(Boolean);
@@ -177,7 +187,7 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
     render(body, ctx) {
       body.innerHTML = String(html`
         ${!isEdit ? html`<div class="segmented kind-seg" style="margin-bottom:14px">${kinds.map((k) =>
-          html`<button type="button" data-v="${k}" data-tone="${k === "charge" ? "elec" : k === "expense" ? "expense" : k}" class="${k === kind ? "on" : ""}">${raw(icon(k === "fuel" ? "fuel" : k === "charge" ? "bolt" : k === "snapshot" ? "gauge" : "receipt", 16))}${k === "snapshot" ? "快照" : KIND_TITLE[k]}</button>`)}</div>` : ""}
+          html`<button type="button" data-v="${k}" aria-pressed="${k===kind}" data-tone="${k === "charge" ? "elec" : k === "expense" ? "expense" : k}" class="${k === kind ? "on" : ""}">${raw(icon(k === "fuel" ? "fuel" : k === "charge" ? "bolt" : k === "snapshot" ? "gauge" : "receipt", 16))}${k === "snapshot" ? "快照" : KIND_TITLE[k]}</button>`)}</div>` : ""}
         <div data-form-slot></div>`);
       const seg = $(".kind-seg", body);
       if (seg) {
@@ -186,7 +196,7 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
           if (!b || b.dataset.v === st.kind || st.submitting || st.accessLost) return;
           const keep = snapshotCommon(body, st);
           if (keep.unresolvedTrip) { toast("尚无上一笔里程，请先填总里程再切换类型"); return; }
-          $$("button", seg).forEach((x) => x.classList.toggle("on", x === b));
+          $$("button", seg).forEach(x=>{x.classList.toggle("on",x===b);x.setAttribute("aria-pressed",String(x===b));});
           finishDraft(st, true);
           st.started = performance.now();
           st.clientId = null;
@@ -244,10 +254,10 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
   }
 
   const p = st.prefill;
-  const socLabel = kind === "fuel" ? "当前电量" : "电量 SOC";
+  const socLabel = "当前电量";
   const levelBlock = (inMore) => {
     const out = [];
-    if (kind === "fuel" && v.has_elec && detailed !== inMore) out.push(levelField("soc_before_pct", "当前电量 SOC", { hint: "填写后混动能耗更准" }));
+    if (kind === "fuel" && v.has_elec && detailed !== inMore) out.push(levelField("soc_before_pct", "当前电量"));
     if (kind === "charge" && v.has_fuel && inMore) out.push(gaugeField("fuel_level_before_pct", "当前油量", v));
     if (kind === "snapshot" && !inMore) {
       if (v.has_elec) out.push(levelField("soc_before_pct", socLabel));
@@ -257,12 +267,12 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
   };
 
   form.innerHTML = String(html`
-    ${record?.status === "in_progress" && kind === "charge" && !finish ? html`<p class="callout">这笔记录仍在充电中。保存修改不会结束充电，也不会计入能耗。</p>` : ""}
-    ${kind === "charge" && !record ? html`<div class="callout" data-start-charge>${raw(icon("plug", 18))}<span class="grow">正在充电？先记开始，拔枪时再补结束</span><button type="button" class="btn btn-sm btn-soft">开始充电</button></div>` : ""}
-    ${kind === "snapshot" ? html`<p class="hint-text">${raw(icon("info", 16))}出发前、长时间停车前后记一下，可以把哨兵等静置耗电单独统计出来。电量和油量记得哪个填哪个，不确定的留空。</p>` : ""}
+    ${record?.status === "in_progress" && kind === "charge" && !finish ? html`<p class="callout">仍在充电中。保存修改不会结束充电。</p>` : ""}
+    ${kind === "charge" && !record ? html`<div class="segmented charge-stage" data-stage><button type="button" data-step="bill" class="on" aria-pressed="true">已充完 · 记账单</button><button type="button" data-step="start" aria-pressed="false">刚插枪 · 记开始</button></div>` : ""}
+    ${kind === "charge" ? html`<div class="charge-bill">${moneyTriple("charge")}<div class="tariff-note tiny muted hidden"></div></div>` : ""}
     ${!record ? html`<div class="row between hidden" data-previous><span class="tiny muted"></span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
-    ${timeField(time)}
     ${odoField()}
+    ${timeField(time)}
     ${kind === "fuel" ? html`
       <div class="field"><label>标号</label><div class="chips" data-grade>${FUEL_GRADES.map((g) => html`<button type="button" class="chip sm" data-v="${g}">${gradeLabel(g)}</button>`)}</div></div>
       ${moneyTriple("fuel")}
@@ -270,17 +280,17 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
       ${levelBlock(false)}` : ""}
     ${kind === "charge" ? html`
       <div class="field"><label>方式</label><div class="chips" data-ctype>${Object.entries(CHARGE_LABEL).map(([k, l]) => html`<button type="button" class="chip sm" data-v="${k}">${l}</button>`)}</div></div>
-      <div class="grid-2 soc-pair">${levelField("soc_before_pct", "开始 SOC")}${levelField("soc_after_pct", "结束 SOC")}</div>
-      <label class="switch"><span class="switch-text"><span data-charge-limit>充到上限（${num(st.limitSoc ?? v.charge_limit_pct)}%）</span><small>勾选后结束 SOC 按上限算</small></span><input type="checkbox" name="charge_to_limit"><span class="track"></span></label>
-      ${moneyTriple("charge")}
-      <div class="tariff-note tiny muted hidden"></div>` : ""}
+      <div class="grid-2 soc-pair">${levelField("soc_before_pct", "充前电量")}${levelField("soc_after_pct", "充后电量")}</div>
+      <label class="switch charge-bill"><span class="switch-text"><span data-charge-limit>充到上限（${num(st.limitSoc ?? v.charge_limit_pct)}%）</span></span><input type="checkbox" name="charge_to_limit"><span class="track"></span></label>
+` : ""}
     ${kind === "snapshot" ? html`${levelBlock(false)}
-      <div class="field"><label>标签</label><div class="chips" data-snap>${["before_park", "after_park", "month_start", "other"].map((t) => html`<button type="button" class="chip sm" data-v="${t}">${SNAPSHOT_TAGS[t]}</button>`)}</div></div>` : ""}
+      <div class="field"><label>标签</label><div class="chips" data-snap>${["before_park", "after_park", "month_start", "other"].map((t) => html`<button type="button" class="chip sm" data-v="${t}">${SNAPSHOT_TAGS[t]}</button>`)}</div><p class="hint" data-park-help hidden>停车前后各记一次，可估算静置耗电。</p></div>` : ""}
     ${kind !== "snapshot" ? placeChips(p?.places || [], kind) : ""}
     <details class="more" ${record && hasMore(record, kind) ? "open" : ""}><summary>${raw(icon("down", 16))}更多</summary><div class="stack">
+      ${kind !== "snapshot" ? amountModeButton() : ""}
       ${kind === "fuel" ? html`<div class="grid-2">${gaugeField("fuel_level_before_pct", "加油前油量", v)}<div class="after-wrap">${gaugeField("fuel_level_after_pct", "加油后油量", v)}</div></div>` : ""}
       ${levelBlock(true)}
-      ${kind === "charge" ? html`<div class="grid-3">${numField("charge_minutes", "时长", "分钟", { mode: "numeric" })}${numField("energy_fee", "电费", "元", { mode: "text" })}${numField("service_fee", "服务费", "元", { mode: "text" })}</div>
+      ${kind === "charge" ? html`<div class="grid-3 charge-bill">${numField("charge_minutes", "时长", "分钟", { mode: "numeric" })}${numField("energy_fee", "电费", "元", { mode: "text" })}${numField("service_fee", "服务费", "元", { mode: "text" })}</div>
         ${numField("extra_fee", "占位/停车费", "元", { mode: "text", hint: "计入花费，不计入电价" })}` : ""}
       ${kind === "fuel" ? numField("extra_fee", "其他费用（洗车等）", "元", { mode: "text", hint: "计入花费，不计入油价" }) : ""}
       ${kind !== "snapshot" ? html`<label class="switch"><span class="switch-text"><span>这之前有漏记的${kind === "fuel" ? "加油" : "充电"}</span><small>勾选后跳过上一段能耗计算，避免拉高平均值</small></span><input type="checkbox" name="missed_before"><span class="track"></span></label>` : ""}
@@ -288,8 +298,10 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
     <div class="field"><label>备注</label>
       <div class="chips hidden" data-notes></div>
       <textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
-    <div class="form-error"></div>`);
+    <div class="form-error" role="alert"></div>`);
 
+  labelFields(form);
+  wireAmountMode(form);
   wireCommon(form, v, st);
   if (record) {
     form.dataset.edit = "1";
@@ -302,12 +314,21 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
 
   const saveLabel = state.offlineOnly ? "保存到本机" : st.queuedItem ? "保存并重试" : finish ? "结束充电" : "保存";
   ctx.setFoot(String(html`${!record ? html`<button type="button" class="btn btn-ghost" data-again>${state.offlineOnly ? "存到本机并再记" : "保存并再记"}</button>` : ""}
-    <button type="button" class="btn btn-primary grow" data-save>${raw(icon("check", 18))}${saveLabel}</button>`));
-  $("[data-save]", ctx.foot).onclick = (e) => save(form, ctx, v, st, { record, finish, again: false, btn: e.currentTarget });
+    <button type="button" class="btn btn-primary grow" data-save>${raw(icon("check", 18))}<span data-submit-label>${saveLabel}</span></button>`));
+  const stage = $("[data-stage]", form);
+  const startOnly = () => !!stage && form.dataset.chargeStage === "start";
+  const syncStage = () => {
+    if (!stage) return;
+    const start = startOnly();
+    $$("button",stage).forEach(b => { const active = b.dataset.step === (start ? "start" : "bill"); b.classList.toggle("on",active); b.setAttribute("aria-pressed", String(active)); });
+    $("[data-submit-label]",ctx.foot).textContent = start ? (state.offlineOnly ? "开始充电 · 存本机" : "记下开始充电") : saveLabel;
+    $("[data-again]",ctx.foot).hidden = start;
+  };
+  if (stage) stage.onclick = e => { const b=e.target.closest("[data-step]"); if (!b || st.submitting) return; form.dataset.chargeStage=b.dataset.step; clearProblem(form,ctx); syncStage(); saveDraft(form,v,st); };
+  syncStage();
+  $("[data-save]", ctx.foot).onclick = (e) => save(form, ctx, v, st, { record, finish, startOnly:startOnly(), again: false, btn: e.currentTarget });
   const again = $("[data-again]", ctx.foot);
   if (again) again.onclick = (e) => save(form, ctx, v, st, { record, again: true, btn: e.currentTarget });
-  const sc = $("[data-start-charge] button", form);
-  if (sc) sc.onclick = (e) => save(form, ctx, v, st, { record: null, startOnly: true, btn: e.currentTarget });
   bindFormHints(form, ctx, v, st, record, () => recompute(form, v, st));
 }
 
@@ -536,7 +557,7 @@ function invalidateEstimates(form, st, source) {
 function selectChip(form, sel, name, value) {
   const el = $(sel, form);
   if (!el) return;
-  $$(".chip", el).forEach((c) => c.classList.toggle("on", c.dataset.v === String(value)));
+  $$(".chip", el).forEach(c=>{const on=c.dataset.v===String(value);c.classList.toggle("on",on);c.setAttribute("aria-pressed",String(on));});
   form.dataset[name] = value;
 }
 
@@ -814,6 +835,7 @@ function restoreDraft(form, v, st, resetForm) {
     const sel = { fuel_grade: "[data-grade]", charge_type: "[data-ctype]", snapshot_tag: "[data-snap]" }[k];
     if (sel) selectChip(form, sel, k, val);
   }
+  if (st.kind === "charge" && d.__ds?.chargeStage === "start") form.dataset.chargeStage = "start";
   if (d.__place) setPlace(form, v, st, d.__place, { defaults: false });
   st.dismissDraft = toast("已恢复上次没保存的内容", {
     action: { label: "清空", onClick: () => {
@@ -867,6 +889,11 @@ export function tariffAmount(place, kwh, startISO, minutes) {
 }
 
 function recompute(form, v, st) {
+  updateTimeLabel(form, fmtDate);
+  const unknown = form.querySelector("[data-odo-unknown-hint]");
+  if (unknown) unknown.hidden = !form.odo_unknown?.checked;
+  const park = $("[data-park-help]",form);
+  if (park) park.hidden = !["before_park","after_park"].includes(form.dataset.snapshot_tag);
   const kind = st.kind;
   const k = st.prefill?.k;
   const T = v.tank_capacity_l;
@@ -1057,7 +1084,7 @@ export function bindFormHints(form, ctx, v, st, record, update) {
           st.accessLost = true;
           ctx.foot.inert = true;
           form.querySelector(".form-error").textContent = NO_VEHICLE_ACCESS;
-          form.querySelector("[data-start-charge] button")?.setAttribute("disabled", "");
+          form.querySelectorAll?.("[data-stage] button")?.forEach(b => { b.disabled = true; });
           ctx.body.querySelectorAll(".kind-seg button").forEach(b => { b.disabled = true; });
           forgetVehicle(v.id);
           return;
@@ -1182,7 +1209,10 @@ function collect(form, v, st, { startOnly = false, finish = false } = {}) {
       energy_fee_cents: cents("energy_fee"),
       service_fee_cents: cents("service_fee"),
     });
-    if (startOnly) b.amount_cents = null;
+    if (startOnly) {
+      b.amount_cents = b.charge_minutes = b.energy_fee_cents = b.service_fee_cents = null;
+      for (const name of ["paid_cents","charge_kwh","soc_after"]) est.delete(name);
+    }
   }
   if (kind === "snapshot") b.snapshot_tag = form.dataset.snapshot_tag || "other";
   if (odo == null) est.add("odometer_km");
@@ -1192,27 +1222,33 @@ function collect(form, v, st, { startOnly = false, finish = false } = {}) {
 }
 
 function validate(form, b, st) {
-  if (!form.occurred_at.value) return "请选择记录时间";
-  if (form.trip_mode?.checked && !form.odo_unknown?.checked && !formNeighbors(st, form.occurred_at.value).prev) {
-    return st.hintsLoading ? "正在核对所选时间的上一笔里程，请稍后保存或填写总里程"
-      : "没有上次里程，请取消「按本次行驶输入」后填写总里程";
+  if (!form.occurred_at.value) return ["occurred_at","请选择记录时间"];
+  const start = b.status === "in_progress" && !st.record;
+  for (const key of (start ? [] : ["amount", "energy_fee", "service_fee", "extra_fee"])) {
+    const input = form.elements[key];
+    if (input?.value.trim() && (val(form,key) == null || val(form,key) < 0)) return [key,"请填写非负金额或完整算式"];
   }
-  if (b.odometer_km == null && !form.odo_unknown?.checked) return "请填写里程，或勾选「不确定里程」";
-  if (b.kind === "snapshot" && b.odometer_km == null && b.soc_before_pct == null && b.fuel_level_before_pct == null) return "快照至少要填里程、电量或油量中的一项";
-  if (b.kind === "fuel" && b.status === "done" && b.fuel_liters == null && b.amount_cents == null) return "请至少填写加油量或金额";
-  for (const n of ["soc_before_pct", "soc_after_pct", "fuel_level_before_pct", "fuel_level_after_pct"]) {
-    if (b[n] != null && (b[n] < 0 || b[n] > 100)) return "电量和油量要在 0–100% 之间";
-  }
-  return "";
+  if (form.trip_mode?.checked && !form.odo_unknown?.checked && !formNeighbors(st, form.occurred_at.value).prev)
+    return ["odometer_km",st.hintsLoading ? "正在核对上次里程，或改填总里程" : "没有上次里程，请取消「本次行驶」后填总里程"];
+  if (b.odometer_km == null && !form.odo_unknown?.checked) return ["odometer_km","填总里程，或选「里程不详」"];
+  if (b.kind === "snapshot" && b.odometer_km == null && b.soc_before_pct == null && b.fuel_level_before_pct == null)
+    return [form.soc_before_pct ? "soc_before_pct" : "odo_unknown","至少填一项：里程、电量或油量"];
+  if (b.kind === "fuel" && b.status === "done" && b.fuel_liters == null && b.amount_cents == null)
+    return ["fuel_liters","填加油量或实付金额"];
+  for (const n of ["soc_before_pct","soc_after_pct","fuel_level_before_pct","fuel_level_after_pct"])
+    if (b[n] != null && (b[n] < 0 || b[n] > 100)) return [n,"请填 0–100% 之间的读数"];
+  return null;
 }
 
 // 同一抽屉的所有保存入口共用锁；确认前不可切类型或再次送出不同载荷。
 function submitting(form, ctx, st, btn, on) {
+  ctx.busy = on;
   if (!on && ctx.root.querySelector(".sheet.closing")) return;
   st.submitting = on;
   if (on) st.stopHints?.();
   else st.resumeHints?.();
-  form.inert = ctx.foot.inert = on;
+  form.inert = on;
+  ctx.foot.inert = on || !!st.accessLost;
   const tabs = $(".kind-seg", ctx.body);
   if (tabs) tabs.inert = on;
   setLoading(btn, on);
@@ -1226,6 +1262,64 @@ function draftReceipt(v, st) {
   };
 }
 
+/* Deliberately do not adopt a newer version number: comparing is not consent to overwrite. */
+const COMPARE_FIELDS = {
+  occurred_at:"时间", odometer_km:"里程 km", amount_cents:"实付（元）", fuel_liters:"加油量 L", fuel_unit_price:"油价 元/L",
+  charge_kwh:"充电量 kWh", charge_unit_price:"电价 元/度", soc_before_pct:"开始电量 %", soc_after_pct:"结束电量 %",
+  fuel_grade:"标号", fuel_is_full:"加满", fuel_level_before_pct:"开始油量 %", fuel_level_after_pct:"结束油量 %",
+  charge_to_limit:"充到上限", charge_type:"充电方式", charge_minutes:"时长（分钟）", energy_fee_cents:"电费（元）",
+  service_fee_cents:"服务费（元）", extra_fee_cents:"其他费用（元）", place_name:"地点", missed_before:"之前漏记",
+  snapshot_tag:"快照类型", category:"费用类别", title:"名称", vendor:"商家", period_start:"保险起期", period_end:"保险止期",
+  sub_items:"险种", status:"状态", note:"备注"
+};
+export function conflictRows(mine, latest) {
+  const format = (k, x) => {
+    if (x == null || x === "") return "未填";
+    if (k === "occurred_at") return String(x).replace("T"," ").slice(0,16);
+    if (k.endsWith("_cents")) return money(x, {digits:2});
+    if (k === "sub_items") return x.map(it => it.name+" "+money(it.cents,{digits:2})).join("、") || "未填";
+    if (k === "category") return EXPENSE_LABEL[x] || String(x);
+    if (k === "charge_type") return CHARGE_LABEL[x] || String(x);
+    if (k === "snapshot_tag") return SNAPSHOT_TAGS[x] || String(x);
+    if (k === "status") return x === "in_progress" ? "充电中" : x === "done" ? "已完成" : String(x);
+    return typeof x === "boolean" ? (x ? "是" : "否") : String(x);
+  };
+  return Object.entries(COMPARE_FIELDS).filter(([k]) => Object.hasOwn(mine,k)).map(([k,label]) =>
+    ({label, mine:format(k,mine[k]), latest:format(k,latest[k])}));
+}
+async function showConflict(form, ctx, st, record, body, latest = null) {
+  const active = () => form.isConnected && state.user?.id === st.ownerId;
+  if (!active()) return;
+  const endpoint = st.kind === "expense" ? "/api/expenses/" : "/api/records/";
+  if (!latest) {
+    try { latest = await api(endpoint + record.id,{headers:{"X-Voltane-Account":String(st.ownerId)}}); }
+    catch { if (active()) showProblem(form,ctx,"记录已变更。本次输入仍保留，请联网后核对。"); return; }
+  }
+  if (!active() || latest.id !== record.id || latest.vehicle_id !== body.vehicle_id) return;
+  form.querySelector(".conflict-panel")?.remove();
+  const panel = document.createElement("section");
+  panel.className = "conflict-panel stack";
+  panel.tabIndex = -1;
+  const rows = conflictRows(body, latest), diffs=rows.filter(x=>x.mine !== x.latest);
+  panel.innerHTML = String(html`<strong>记录已被修改，本次输入仍保留。</strong>
+    ${diffs.length ? html`<dl>${diffs.map(x=>html`<dt>${x.label}</dt><dd>我的：${x.mine}　·　最新：${x.latest}</dd>`)}</dl>` : html`<p class="small muted">所比较的字段没有差异。</p>`}
+    <div class="row wrap"><button type="button" class="btn btn-sm" data-copy-mine>复制我的输入</button><button type="button" class="btn btn-sm" data-view-current>查看最新记录</button></div>`);
+  form.prepend(panel);
+  const text=rows.map(x=>x.label+"："+x.mine).join("\n");
+  panel.querySelector("[data-copy-mine]").onclick = async () => {
+    try { await navigator.clipboard.writeText(text); toast("已复制本次输入"); }
+    catch { let a=panel.querySelector("textarea"); if(!a){a=document.createElement("textarea");a.readOnly=true;a.className="input";a.setAttribute("aria-label","我的输入，长按复制");panel.append(a);} a.value=text;a.focus();a.select(); }
+  };
+  panel.querySelector("[data-view-current]").onclick=async()=>{
+    const { detailHtml }=await import("./records.js");
+    if(!active())return;
+    sheet({title:"最新记录（只读）",render(node){node.innerHTML=String(detailHtml({...latest,type:st.kind==="expense"?"expense":"record",can_edit:false},state.vehicles.find(v=>v.id===body.vehicle_id)));}});
+  };
+  // The submission lock is released in finally; only then may the comparison take focus.
+  requestAnimationFrame(() => { if (active() && panel.isConnected) panel.focus({preventScroll:true}); });
+  panel.scrollIntoView({block:"start"});
+}
+
 async function save(form, ctx, v, st, { record, again = false, startOnly = false, finish = false, btn }) {
   if (st.submitting) return;
   const errEl = $(".form-error", form);
@@ -1233,8 +1327,9 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
   if (st.accessLost || (state.offlineOnly && !offlineCanEdit(v.id))) { errEl.textContent = NO_VEHICLE_ACCESS; return; }
   const body = collect(form, v, st, { startOnly, finish });
   const err = validate(form, body, st);
-  errEl.textContent = err;
-  if (err) return;
+  clearProblem(form,ctx);
+  errEl.textContent = "";
+  if (err) return showProblem(form,ctx,err[1],form.elements[err[0]]);
   if (!record) body.client_id = (st.clientId ??= uuid());
   else body.version = record.version;
   submitting(form, ctx, st, btn, true);
@@ -1250,15 +1345,14 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
         if (!go || !form.isConnected) return;
         outcome = await send({ ...body, force: true });
       } else if (e.status === 409 && e.detail?.code === "conflict") {
-        toast(e.detail.message, { error: true });
-        ctx.close();
+        await showConflict(form,ctx,st,record,body,e.detail.record);
         emit("data-changed");
         return;
       } else throw e;
     }
     if (state.user?.id !== st.ownerId) return;
     clearDraft();
-    if (outcome.local) { finishLocalSave(ctx, st.kind, v, again, outcome.message); return; }
+    if (outcome.local) { finishLocalSave(ctx, st.kind, v, again, outcome.message, outcome.unconfirmed); return; }
     const res = outcome.result;
     maybeSuggestPlace(v, body);
     afterSave(res, record);
@@ -1267,15 +1361,15 @@ async function save(form, ctx, v, st, { record, again = false, startOnly = false
       setTimeout(() => openRecordForm({ kind: st.kind, vehicle: v }), 220);
     } else ctx.close(true);
   } catch (e) {
-    errEl.textContent = e.message;
+    showProblem(form,ctx,e.message);
   } finally {
     submitting(form, ctx, st, btn, false);
   }
 }
 
-function finishLocalSave(ctx, kind, vehicle, again, message) {
+function finishLocalSave(ctx, kind, vehicle, again, message, unconfirmed) {
   const reopen = again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing");
-  toast(message ? "本机副本已保留，入账待核对" : "已保存到本机", { sub: message || "尚未收到服务器确认，联网核对账号后同步" });
+  toast(message || unconfirmed ? "本机已保留 · 入账待核对" : "已存本机 · 待同步", { sub: message || "" });
   ctx.close(true);
   if (reopen) setTimeout(() => openRecordForm({ kind, vehicle }), 220);
 }
@@ -1387,23 +1481,29 @@ function bindExpenseDraft(form, v, st, getCategory, setCategory) {
 
 function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   const cat = record?.category || preset.category || "maintenance";
+  const frequent = ["maintenance","parking","toll"];
   form.innerHTML = String(html`
-    <div class="cat-grid">${Object.entries(EXPENSE_LABEL).map(([k, l]) => html`<button type="button" class="cat-tile ${k === cat ? "on" : ""}" data-cat="${k}">
-      <span class="ico sm expense">${raw(icon(CATEGORY_ICON[k], 18))}</span><span>${l}</span></button>`)}</div>
-    <div class="field"><label>金额</label><div class="input-wrap"><input class="input num big-input" name="amount" inputmode="text" placeholder="0.00，可输入 200+15"><span class="unit">元</span></div></div>
+    <div class="field"><label>实付金额</label><div class="input-wrap"><input class="input num big-input" name="amount" inputmode="decimal" placeholder="0.00"><span class="unit">元</span></div></div>
+    <div class="field"><label>费用类别</label><div class="rec-filterbar cat-grid-quick">
+      ${frequent.map(k=>html`<button type="button" class="chip sm" data-cat="${k}">${EXPENSE_LABEL[k]}</button>`)}
+      <select aria-label="其他费用类别" class="chip sm" data-extra-cat><option value="">更多类别…</option>${Object.entries(EXPENSE_LABEL).filter(([k])=>!frequent.includes(k)).map(([k,l])=>html`<option value="${k}">${l}</option>`)}</select>
+    </div></div>
     <div class="ins-block stack hidden">
-      <div class="field"><label>险种 <span class="tiny muted">填了各项金额会自动合计</span></label>
-        <div class="ins-items">${INSURANCE_ITEMS.map((n) => html`<div class="input-wrap"><span class="ins-name">${n}</span><input class="input num" data-ins="${n}" inputmode="decimal" placeholder="–"><span class="unit">元</span></div>`)}</div></div>
+      <details class="audit-fold" data-split-insurance><summary>按险种拆分</summary>
+        <div class="ins-items">${INSURANCE_ITEMS.map((n) => html`<div class="input-wrap"><span class="ins-name">${n}</span><input class="input num" data-ins="${n}" inputmode="decimal" placeholder="–"><span class="unit">元</span></div>`)}</div></details>
       <div class="grid-2"><div class="field"><label>保险起期</label><input class="input" type="date" name="period_start"></div>
-        <div class="field"><label>保险止期</label><input class="input" type="date" name="period_end"></div></div>
-      <span class="hint tiny muted">止期可留空；填入保单上的止期后才据此更新「保险到期」提醒。</span>
+        <div class="field"><label>保险止期（选填）</label><input class="input" type="date" name="period_end"></div></div>
+      <span class="hint tiny muted">填止期才更新到期提醒。</span>
     </div>
     ${timeField(time)}
+    <details class="more" data-exp-more><summary>${raw(icon("down", 16))}更多信息</summary><div class="stack">${amountModeButton()}
     ${numField("odometer_km", "里程（可选）", "km", { mode: "numeric", ph: "输入仪表盘总里程" })}
     <div class="grid-2"><div class="field"><label>名称（可选）</label><input class="input" name="title" maxlength="64" placeholder="如：小保养"></div>
       <div class="field"><label>商家（可选）</label><input class="input" name="vendor" maxlength="64" placeholder="如：4S 店"></div></div>
-    <div class="field"><label>备注</label><textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
-    <div class="form-error"></div>`);
+    <div class="field"><label>备注</label><textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div></div></details>
+    <div class="form-error" role="alert"></div>`);
+  labelFields(form);
+  wireAmountMode(form);
   $("[data-time-chips]", form)?.addEventListener("click", (e) => {
     const c = e.target.closest("[data-t]");
     if (!c) return;
@@ -1418,6 +1518,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   let category = cat;
   const insBlock = $(".ins-block", form);
   const updatePlaceholder = () => {
+    updateTimeLabel(form,fmtDate);
     const last = formNeighbors(st, form.occurred_at.value).prev?.[1];
     form.odometer_km.placeholder = last == null ? "输入仪表盘总里程" : "上次 " + km(last) + " km";
   };
@@ -1432,14 +1533,18 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
     form.amount.classList.toggle("auto", complete);
   };
   const syncCat = () => {
+    const sel=$("[data-extra-cat]",form);
+    sel.value = frequent.includes(category) ? "" : category;
+    sel.classList.toggle("on",!!sel.value);
+    $$("[data-cat]",form).forEach(b=>{const on=b.dataset.cat===category; b.classList.toggle("on",on); b.setAttribute("aria-pressed",String(on));});
     insBlock.classList.toggle("hidden", category !== "insurance");
     syncInsuranceAmount();
   };
-  $(".cat-grid", form).addEventListener("click", (e) => {
+  $("[data-extra-cat]",form).addEventListener("change",e=>{if(e.target.value) category=e.target.value; syncCat();});
+  $(".cat-grid-quick", form).addEventListener("click", (e) => {
     const b = e.target.closest("[data-cat]");
     if (!b) return;
     category = b.dataset.cat;
-    $$(".cat-tile", form).forEach((x) => x.classList.toggle("on", x === b));
     syncCat();
   });
   form.addEventListener("input", (e) => {
@@ -1471,28 +1576,30 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   }
   if (!record) bindExpenseDraft(form, v, st, () => category, value => {
     category = value;
-    $$("[data-cat]", form).forEach(b => b.classList.toggle("on", b.dataset.cat === category));
+    syncCat();
   });
   syncCat();
+  $("[data-exp-more]",form).open = [form.vendor,form.title,form.note,form.odometer_km].some(i=>!!i?.value);
+  $("[data-split-insurance]",form).open = $$("[data-ins]",form).some(i=>!!i.value);
   updatePlaceholder();
   ctx.setFoot(String(html`${!record ? html`<button type="button" class="btn btn-ghost" data-again>${state.offlineOnly ? "存到本机并再记" : "保存并再记"}</button>` : ""}
     <button type="button" class="btn btn-primary grow" data-save>${raw(icon("check", 18))}${state.offlineOnly ? "保存到本机" : st.queuedItem ? "保存并重试" : "保存"}</button>`));
   const submitExpense = async (again, btn) => {
     if (st.submitting) return;
+    clearProblem(form,ctx);
     const err = $(".form-error", form);
     if (state.user?.id !== st.ownerId) { err.textContent = "账号已切换，未提交"; return; }
     if (st.accessLost || (state.offlineOnly && !offlineCanEdit(v.id))) { err.textContent = NO_VEHICLE_ACCESS; return; }
-    if (!form.occurred_at.value) { err.textContent = "请选择记录时间"; return; }
+    if (!form.occurred_at.value) return showProblem(form,ctx,"请选择记录时间",form.occurred_at);
     if (category === "insurance" && form.period_start.value && form.period_end.value && form.period_end.value < form.period_start.value) {
-      err.textContent = "保险止期不能早于起期"; return;
+      return showProblem(form,ctx,"止期不能早于起期",form.period_end);
     }
     if (category === "insurance" && $$("[data-ins]", form).some(i => i.value.trim() !== "" && (toNum(i.value) == null || toNum(i.value) < 0))) {
-      err.textContent = "请检查险种金额，每项须为非负数"; return;
+      return showProblem(form,ctx,"请填非负金额",$$("[data-ins]",form).find(i=>i.value.trim() && (toNum(i.value)==null || toNum(i.value)<0)));
     }
     const amt = evalAmount(form.amount.value);
     if (amt == null || amt < 0) {
-      err.textContent = "请填写金额";
-      return;
+      return showProblem(form,ctx,"请填写有效金额",form.amount);
     }
     const body = {
       vehicle_id: v.id,
@@ -1516,7 +1623,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
       const outcome = await submitEntry("/api/expenses", body, st.ownerId, "费用", record?.id);
       if (state.user?.id !== st.ownerId) return;
       clearDraft();
-      if (outcome.local) { finishLocalSave(ctx, "expense", v, again, outcome.message); return; }
+      if (outcome.local) { finishLocalSave(ctx, "expense", v, again, outcome.message, outcome.unconfirmed); return; }
       const res = outcome.result;
       if (again && ctx.root.isConnected && !ctx.root.querySelector(".sheet.closing")) {
         ctx.close(true);
@@ -1536,7 +1643,8 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
         }
       }
     } catch (ex) {
-      err.textContent = ex.message;
+      if (record?.id && ex.status===409 && ex.detail?.code !== "account_changed") await showConflict(form,ctx,st,record,body);
+      else showProblem(form,ctx,ex.message);
     } finally {
       submitting(form, ctx, st, btn, false);
     }

@@ -9,10 +9,10 @@ import { fmtDate, html, km, money, num, raw, relDay } from "./util.js";
 
 export function itemTitle(it) {
   if (it.type === "expense") return (EXPENSE_LABEL[it.category] || "费用") + (it.title ? ` · ${it.title}` : "");
-  if (it.kind === "fuel") return `${gradeLabel(it.fuel_grade) || "加油"} ${it.fuel_liters != null ? num(it.fuel_liters) + "L" : ""}`.trim();
+  if (it.kind === "fuel") return `${gradeLabel(it.fuel_grade) || "加油"} ${it.fuel_liters != null ? num(it.fuel_liters) + " L" : ""}`.trim();
   if (it.kind === "charge") {
     if (it.status === "in_progress") return `${chargeLabel(it.charge_type) || "充电"} · 充电中`;
-    return `${chargeLabel(it.charge_type) || "充电"} ${it.charge_kwh != null ? num(it.charge_kwh) + "kWh" : ""}`.trim();
+    return `${chargeLabel(it.charge_type) || "充电"} ${it.charge_kwh != null ? num(it.charge_kwh) + " kWh" : ""}`.trim();
   }
   const parts = [];
   if (it.soc_before_pct != null) parts.push(`电 ${num(it.soc_before_pct, 0)}%`);
@@ -29,7 +29,7 @@ export function itemIcon(it) {
 }
 
 function badgeHtml(b) {
-  const unit = b.energy === "elec" ? "kWh/百km" : b.energy === "combined" ? "L/百km 折合" : "L/百km";
+  const unit = b.energy === "elec" ? "kWh/100 km" : b.energy === "combined" ? "L/100 km 折合" : "L/100 km";
   if (b.kind === "idle" && b.per_day != null) {
     if (b.per_day < 0.05 && !b.anomaly) return "";
     return html`<span class="badge ${b.anomaly ? "warn" : ""}" title="静置耗电">${b.anomaly ? raw("●") : ""}${num(b.per_day)} kWh/天</span>`;
@@ -59,14 +59,16 @@ export function itemRow(it, { showDate = true } = {}) {
   if (it.source === "backfill" || it.source === "import") tags.push(raw(`<span class="src-ico" title="补录" aria-label="补录">${icon("history", 13)}</span>`));
   if (it.source === "auto_fix") tags.push(html`<span class="badge warn">自动补</span>`);
   if (it.pending) {
-    tags.push(html`<span class="badge warn">${it.duplicate ? "可能重复 · 点此核对" : "待同步"}</span>`);
+    tags.push(html`<span class="badge warn">${it.duplicate ? "可能重复 · 点此核对" : it.error || it.unconfirmed ? "入账待核对" : "待同步"}</span>`);
     if (it.error) sub.push(it.error);
   }
   const badges = (it.badges || []).map(badgeHtml).filter(Boolean);
+  if ((it.badges || []).some(b => b.anomaly)) tags.push(html`<span class="badge warn rec-mobile-only">异常</span>`);
+  const author = shared(it.vehicle_id) && it.created_by?.name;
   return html`<button class="list-item rec-row ${it.pending ? "pending" : ""}" data-type="${it.type}" data-id="${it.id ?? ""}" data-duplicate="${it.duplicate ? it.client_id : ""}">
     ${itemIcon(it)}
     <span class="grow"><span class="rec-title"><span class="t">${itemTitle(it)}</span> ${tags}</span>
-      <span class="rec-sub">${sub.join(" · ")}</span></span>
+      <span class="rec-sub">${author ? html`<span class="rec-mobile-only">${author} · </span>` : ""}${sub.join(" · ")}</span></span>
     <span class="rec-right">${cents != null ? html`<b class="num">${money(cents)}</b>` : it.kind === "snapshot" ? "" : html`<b class="faint">–</b>`}
       <span class="row ${badges.length > 1 ? "multi" : ""}" style="gap:4px;justify-content:flex-end">${badges}${shared(it.vehicle_id) ? avatar(it.created_by, "sm") : ""}</span></span>
   </button>`;

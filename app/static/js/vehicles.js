@@ -1,12 +1,14 @@
 /* vehicles.js — 新车向导、车辆详情（数据体检、成员与邀请、历史汇总、参数、动态） */
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
+import { labelFields } from "./form-feedback.js";
 import { listen, refreshChrome, resetView, setNav, setTitle, view, vehicleDot } from "./shell.js";
 import {
   CHARGE_LABEL,
   ENERGY_LABEL,
   FUEL_GRADES,
   ROLE_LABEL,
+  canEdit,
   currentVehicle,
   emit,
   gradeLabel,
@@ -15,7 +17,7 @@ import {
   state,
 } from "./state.js";
 import { avatar, bindChips, bindSegmented, confirmDialog, emptyState, promptDialog, setLoading, sheet, skeleton, switchRow, toast, toastError } from "./ui.js";
-import { $, $$, ago, api, esc, fixed, fmtDate, html, km, money, num, parseUTC, raw, toNum, todayISO, yuanToCents } from "./util.js";
+import { $, $$, ago, api, esc, fixed, fmtDate, html, km, money, num, parseUTC, raw, store, toNum, todayISO, yuanToCents } from "./util.js";
 
 const COLORS = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#111827", "#64748B"];
 const TYPE_DESC = {
@@ -35,7 +37,9 @@ export function wizardPage() {
   setNav("vehicle");
   setTitle("添加车辆");
   const el = view();
-  const st = {
+  const owner = state.user;
+  const draftKey = owner ? "wizard:v1:" + owner.id + ":" + owner.username : null;
+  const initial = {
     step: 1,
     v: { name: "", plate: "", brand: "", model: "", energy_type: "phev", color: COLORS[0], tank_capacity_l: null, battery_usable_kwh: null,
       charge_limit_pct: 100, default_fuel_grade: "92", default_charge_type: "home", fuel_gauge_mode: "pct", fuel_gauge_bars: null,
@@ -43,6 +47,20 @@ export function wizardPage() {
     start: { mode: "existing" },
     summary: {},
     reminders: {},
+  };
+  let st = structuredClone(initial);
+  const saved = draftKey && store.get(draftKey);
+  const resume = saved && saved.owner === owner?.id && saved.username === owner?.username &&
+    Date.now()-saved.at >= 0 && Date.now()-saved.at < 86400000 &&
+    Number.isInteger(saved.state?.step) && saved.state.step >= 1 && saved.state.step <= 4 &&
+    typeof saved.state.v?.name === "string" && Object.hasOwn(TYPE_DESC,saved.state.v.energy_type) &&
+    ["existing","new","skip"].includes(saved.state.start?.mode) &&
+    saved.state.summary && typeof saved.state.summary==="object" && saved.state.reminders && typeof saved.state.reminders==="object";
+  if (saved && !resume) store.del(draftKey);
+  let started = false, committed = false;
+  const persist = snapshot => {
+    if (draftKey && started && !committed && state.user === owner)
+      store.set(draftKey, {owner:owner.id, username:owner.username, at:Date.now(), state:snapshot});
   };
   const steps = ["基本信息", "能源参数", "怎么开始记", "提醒"];
   const draw = () => {
@@ -56,18 +74,37 @@ export function wizardPage() {
         ${s > 1 && s < 4 ? html`<button class="btn btn-ghost" id="wiz-skip">跳过</button>` : ""}
         <button class="btn btn-primary" id="wiz-next">${s < 4 ? "下一步" : "完成"}${raw(icon(s < 4 ? "right" : "check", 18))}</button></div></div>`);
     const f = $("#wiz");
-    wireStep(f, st, draw);
+    labelFields(f);
+    f.onsubmit = e => { e.preventDefault(); $("#wiz-next",el)?.click(); };
+    wireStep(f, st, () => { started = true; persist(st); draw(); });
+    const saveInputs = () => {
+      if (!f.isConnected || committed) return;
+      started = true;
+      const snapshot = structuredClone(st);
+      read(f, snapshot);
+      persist(snapshot);
+    };
+    for (const ev of ["input","change","click"]) f.addEventListener(ev, saveInputs);
+    if (started) persist(st);
     $("#wiz-back")?.addEventListener("click", () => {
       read(f, st);
       st.step--;
       draw();
     });
     $("#wiz-skip")?.addEventListener("click", () => {
+      if (st.step === 3) st.start.mode = "skip";
+      if (st.step === 2) {
+        for (const name of ["tank_capacity_l", "battery_usable_kwh", "charge_limit_pct", "default_charge_type",
+          "default_fuel_grade", "fuel_gauge_mode", "fuel_gauge_bars", "record_style"]) st.v[name] = initial.v[name];
+      }
+      started = true;
       st.step++;
       draw();
     });
     $("#wiz-next").addEventListener("click", async (e) => {
       read(f, st);
+      started = true;
+      persist(st);
       const err = validateStep(st);
       $("#wiz-err").textContent = err;
       if (err) return;
@@ -76,32 +113,44 @@ export function wizardPage() {
         draw();
         return;
       }
-      setLoading(e.currentTarget, true);
+      if (committed) return;
+      const button = e.currentTarget;
+      setLoading(button, true);
       try {
-        const res = await api("/api/vehicles", { method: "POST", body: buildPayload(st) });
+        const res = await api("/api/vehicles", { method: "POST", body: buildPayload(st), headers:{"X-Voltane-Account":String(owner.id)} });
+        committed = true;
+        if (draftKey) store.del(draftKey);
+        if (state.user !== owner || !f.isConnected) return;
         await loadVehicles();
         setVehicle(res.id);
         refreshChrome();
-        const tips = [hasFuel(st.v.energy_type) && "加油尽量加满", hasElec(st.v.energy_type) && "充电时填一下电量"].filter(Boolean);
-        toast(`已添加「${res.name}」`, { sub: `以后${tips.join("、")}，能耗就会越来越准` });
+        toast(`已添加「${res.name}」`);
         navigate("/");
       } catch (ex) {
-        $("#wiz-err").textContent = ex.message;
+        if (f.isConnected) $("#wiz-err",el).textContent = committed ? "车辆已添加，请刷新查看。" : ex.message;
       } finally {
-        setLoading(e.currentTarget, false);
+        if (!committed) setLoading(button,false);
       }
     });
   };
-  draw();
+  if (resume) {
+    el.innerHTML = String(html`<section class="card stack"><h2>继续添加车辆？</h2><p class="small muted">${saved.state.v.name || "未命名车辆"} · 第 ${saved.state.step} 步：${steps[saved.state.step-1]}</p>
+      <button class="btn btn-primary" data-resume>继续填写</button><button class="btn btn-ghost" data-discard>丢弃草稿，重新开始</button></section>`);
+    $("[data-resume]",el).onclick=()=>{st=saved.state;started=true;draw();};
+    $("[data-discard]",el).onclick=async()=>{
+      if(!await confirmDialog({title:"丢弃这份建车草稿？",ok:"丢弃",danger:true}) || state.user!==owner || location.pathname!=="/vehicles/new") return;
+      store.del(draftKey);st=structuredClone(initial);started=false;draw();
+    };
+  } else draw();
 }
 
 function step1(st) {
   const v = st.v;
   return html`
     <div class="field"><label>车名</label><input class="input" name="name" value="${v.name}" maxlength="32" placeholder="如：秦PLUS、家里的车"></div>
-    <div class="grid-2"><div class="field"><label>车牌（可选）</label><input class="input" name="plate" value="${v.plate}" maxlength="16" placeholder="京A·12345"></div>
-      <div class="field"><label>品牌型号（可选）</label><input class="input" name="model" value="${v.model}" maxlength="32" placeholder="比亚迪 秦PLUS DM-i"></div></div>
-    <div class="field"><label>车型</label><div class="type-grid">${["phev", "erev", "bev", "hev", "ice"].map((t) => html`<button type="button" class="type-tile ${v.energy_type === t ? "on" : ""}" data-type="${t}">
+    <details class="audit-fold" ${v.plate || v.model ? "open" : ""}><summary>车牌与型号（可选）</summary><div class="grid-2"><div class="field"><label>车牌（可选）</label><input class="input" name="plate" value="${v.plate}" maxlength="16" placeholder="京A·12345"></div>
+      <div class="field"><label>品牌型号（可选）</label><input class="input" name="model" value="${v.model}" maxlength="32" placeholder="比亚迪 秦PLUS DM-i"></div></div></details>
+    <div class="field"><label>车型</label><div class="type-grid">${["phev", "erev", "bev", "hev", "ice"].map((t) => html`<button type="button" class="type-tile ${v.energy_type === t ? "on" : ""}" data-type="${t}" aria-pressed="${v.energy_type === t}">
       <span class="type-ico">${raw(icon(t === "bev" ? "bolt" : t === "ice" || t === "hev" ? "fuel" : "car", 22))}</span><b>${ENERGY_LABEL[t]}</b><small>${TYPE_DESC[t]}</small></button>`)}</div></div>
     <div class="field"><label>颜色</label><div class="swatches">${COLORS.map((c) => html`<button type="button" class="swatch ${v.color === c ? "on" : ""}" data-color="${c}" style="background:${c}" aria-label="${c}"></button>`)}</div></div>`;
 }
@@ -185,11 +234,11 @@ const WIZ_REMINDERS = [
 
 function step4(st) {
   const ice = ["ice", "hev"].includes(st.v.energy_type);
-  return html`<p class="muted small">勾选需要的提醒，填上下次到期的日期或里程（填一个就行，都填时哪个先到算哪个）。周期是常见值，请按你的保养手册改，留空就是一次性提醒。以后在「提醒」页随时可以改。</p>
+  return html`<p class="muted small">按需添加，也可直接完成。日期和里程都填时，以先到者为准。</p>
     <div class="rem-pick">${WIZ_REMINDERS.map((t) => {
       const r = st.reminders[t.key] || {};
-      const km = r.km ?? (t.useKm ? (ice && t.iceKm ? t.iceKm : t.km) : null);
-      const months = r.months ?? t.months ?? null;
+      const km = Object.hasOwn(r, "km") ? r.km : (t.useKm ? (ice && t.iceKm ? t.iceKm : t.km) : null);
+      const months = Object.hasOwn(r, "months") ? r.months : (t.months ?? null);
       return html`<div class="rem-pick-item ${r.on ? "on" : ""}" data-rk="${t.key}">
         <label class="rem-pick-row"><input type="checkbox" data-on ${r.on ? "checked" : ""}><span class="grow"><b>${t.title}</b></span></label>
         <div class="rem-pick-body ${r.on ? "" : "hidden"}">
@@ -373,6 +422,9 @@ export async function vehiclePage() {
   }
   const owner = v.role === "owner";
   const editable = (v.role === "owner" || v.role === "editor") && !v.is_archived;
+  const renderIssue = i => html`<div class="issue ${i.level}" data-key="${i.key}">
+            <span class="${i.level === "warn" ? "warn-c" : "muted"}">${raw(icon(i.level === "warn" ? "warning" : "info", 18))}</span><span class="grow small">${i.text}</span>
+            <span class="row">${issueAction(i, editable)}<button class="icon-btn" data-dismiss="${i.key}" aria-label="不再提示">${raw(icon("x", 14))}</button></span></div>`;
   const cov = health.coverage;
   const hasPreLedger = health.latest_odo != null && health.latest_odo > health.ledger_km + 50;
   el.innerHTML = String(html`<div id="vpage" class="stack">
@@ -390,23 +442,21 @@ export async function vehiclePage() {
 
     <div class="vehicle-grid">
       <div class="stack">
-        <div class="section-title" style="margin-top:4px"><span>数据体检</span><span class="tiny">缺数据只会降低精度，不影响使用</span></div>
+        <div class="section-title" style="margin-top:4px"><span>数据体检</span></div>
         <div class="card">
           <div class="coverage">${Object.entries(cov).map(([k, c]) => html`<div class="cov-item"><div class="row between"><span class="small">${k === "fuel" ? "油耗" : "电耗"}精确覆盖</span><b class="num">${c != null ? num(c * 100, 0) + "%" : "–"}</b></div>
             <div class="progress ${c != null && c > 0.6 ? "ok" : "soon"}"><i style="width:${(c || 0) * 100}%"></i></div></div>`)}
             <p class="tiny muted">正式建账以来（${km(health.ledger_km)} km）精确能耗覆盖率${hasPreLedger ? "（不含建账前补录里程）" : ""}</p></div>
-          ${health.issues.length ? html`<div class="issues">${health.issues.map((i) => html`<div class="issue ${i.level}" data-key="${i.key}">
-            <span class="${i.level === "warn" ? "warn-c" : "muted"}">${raw(icon(i.level === "warn" ? "warning" : "info", 18))}</span><span class="grow small">${i.text}</span>
-            <span class="row">${issueAction(i, editable)}<button class="icon-btn" data-dismiss="${i.key}" aria-label="不再提示" style="width:30px;height:30px">${raw(icon("x", 14))}</button></span></div>`)}</div>`
+          ${health.issues.length ? html`<div class="issues">${renderIssue(health.issues[0])}${health.issues.length > 1 ? html`<details class="audit-fold"><summary>其他 ${health.issues.length - 1} 项</summary>${health.issues.slice(1).map(renderIssue)}</details>` : ""}</div>`
             : html`<div class="row ok-c small" style="margin-top:10px">${raw(icon("check", 18))}数据很完整</div>`}
         </div>
 
-        <div class="section-title"><span>区间汇总补录（没逐条记的油/电）</span>${editable ? html`<button class="link-btn" id="s-add">${raw(icon("plus", 14))} 添加</button>` : ""}</div>
+        <div class="section-title"><span>补录汇总</span>${editable ? html`<button class="link-btn" id="s-add">${raw(icon("plus", 14))} 添加</button>` : ""}</div>
         ${summaries.length ? html`<div class="card flush list">${summaries.map((s) => html`<button class="list-item" data-sum="${s.id}"><span class="ico sm">${raw(icon("history", 16))}</span>
           <span class="grow">${s.start_date} 至 ${s.end_date} <span class="badge">${s.mode === "total" ? "填账单总数" : "只填漏记部分"}</span>
             <div class="tiny muted">${[s.fuel_liters != null && num(s.fuel_liters) + "L", s.fuel_cents != null && "加油 " + money(s.fuel_cents), s.elec_kwh != null && num(s.elec_kwh) + "kWh", s.elec_cents != null && "充电 " + money(s.elec_cents)].filter(Boolean).join(" · ")}
             ${s.diff?.warnings?.length ? html` · <span class="warn-c">${s.diff.warnings.some(w => w.endsWith("_overlap")) ? "账期冲突，未重复计入" : "总量小于已结清量"}</span>` : ""}</div></span>${raw(icon("right", 16))}</button>`)}</div>`
-          : html`<div class="card"><p class="small muted">一条条记不清时，可以按一段时间填合计（如家充桩 App 的月度度数），系统会自动扣掉已经逐条记过的部分。</p></div>`}
+          : html`<div class="card"><p class="small muted">没有逐笔记录？可按账期补录。</p></div>`}
       </div>
 
       <div class="stack">
@@ -453,7 +503,7 @@ function bindVehiclePage(el, v, members, summaries, invites) {
     try {
       if (t.dataset.dismiss) {
         await api(`/api/vehicles/${v.id}/hints/dismiss`, { method: "POST", body: { key: t.dataset.dismiss } });
-        t.closest(".issue").remove();
+        if (el.isConnected && currentVehicle()?.id === v.id) vehiclePage();
       } else if (t.dataset.act) {
         if (t.dataset.act === "open_summaries") {
           const id = Number(t.dataset.key.split(":")[1]);
@@ -602,7 +652,7 @@ function inviteMeta(i) {
 
 function copyInvite(code) {
   const link = `${location.origin}/join/${code}`;
-  const text = `邀请你一起记录用车数据，打开 ${link} 或在「我的 → 加入车辆」输入邀请码 ${code}`;
+  const text = `邀请你加入用车账本，打开 ${link} 或在「我的 → 加入车辆」输入邀请码 ${code}`;
   (navigator.clipboard?.writeText(text) || Promise.reject()).then(
     () => toast("邀请链接已复制", { sub: code }),
     () => promptDialog({ title: "复制邀请", label: "长按复制下面的内容", value: text })
@@ -627,6 +677,7 @@ function inviteSheet(v) {
       let mode = "code";
       bindSegmented($("#inv-mode", body), (k) => {
         mode = k;
+        $("[data-ok]",ctx.foot).lastChild.textContent = k === "code" ? "生成邀请" : "添加成员";
         $$("[data-pane]", body).forEach((p) => p.classList.toggle("hidden", p.dataset.pane !== k));
       });
       bindChips($("#inv-role", body));
@@ -634,7 +685,7 @@ function inviteSheet(v) {
       const showLong = () => $("#inv-long", body).classList.toggle("hidden", pick.days !== "" && pick.uses !== "");
       bindSegmented($("#inv-days", body), (k) => { pick.days = k; showLong(); });
       bindSegmented($("#inv-uses", body), (k) => { pick.uses = k; showLong(); });
-      ctx.setFoot(`<button class="btn btn-primary grow" data-ok>${icon("check", 18)}确定</button>`);
+      ctx.setFoot(`<button class="btn btn-primary grow" data-ok>${icon("check", 18)}生成邀请</button>`);
       $("[data-ok]", ctx.foot).onclick = async (e) => {
         const role = $("#inv-role .chip.on", body).dataset.v;
         setLoading(e.currentTarget, true);
@@ -662,33 +713,43 @@ function inviteSheet(v) {
 
 function summarySheet(v, s = null) {
   sheet({
-    title: s ? "编辑汇总" : "添加汇总",
+    title: s ? (canEdit(v) ? "编辑汇总" : "汇总详情") : "添加汇总",
     render(body, ctx) {
+      if (!canEdit(v)) {
+        if (!s) { body.textContent = "这辆车只能查看"; return; }
+        const values = [[s.fuel_liters, " L"], [s.fuel_cents == null ? null : money(s.fuel_cents), "（加油）"],
+          [s.elec_kwh, " kWh"], [s.elec_cents == null ? null : money(s.elec_cents), "（充电）"]].filter(([value]) => value != null);
+        body.innerHTML = String(html`<div class="stack"><b>${s.start_date} 至 ${s.end_date}</b><p>${s.mode === "total" ? "整张账单" : "仅漏记部分"}</p><p>${values.map(([value, unit]) => String(value) + unit).join(" · ")}</p>${s.note ? html`<p>${s.note}</p>` : ""}</div>`);
+        return;
+      }
+      const account = state.user;
+      const headers = {"X-Voltane-Account": String(account.id)};
       body.innerHTML = String(html`<div class="stack">
-        <p class="tiny muted">一段时间内没有逐条记录的补能，按合计填写。用于花费和长期粗估。含未定位补能的区间不生成精确段；月账与年账只补差，不重复相加。</p>
+        <div class="field"><label>填写方式</label><div class="segmented" id="s-mode"><button data-v="extra" class="${!s || s.mode === "extra" ? "on" : ""}">仅漏记部分</button><button data-v="total" class="${s?.mode === "total" ? "on" : ""}">整张账单</button></div></div>
+        <p class="small muted" data-mode-note ${s?.mode === "total" ? "" : "hidden"}>整账会扣除已记部分。</p>
         <div class="grid-2"><div class="field"><label>开始日期</label><input class="input" type="date" name="start_date" value="${s?.start_date || ""}"></div>
           <div class="field"><label>结束日期</label><input class="input" type="date" name="end_date" value="${s?.end_date || todayISO()}"></div></div>
         <div class="grid-2"><div class="field"><label>期初里程（选填）</label><input class="input num" name="start_odometer_km" inputmode="decimal" value="${s?.start_odometer_km ?? ""}"></div>
           <div class="field"><label>期末里程（选填）</label><input class="input num" name="end_odometer_km" inputmode="decimal" value="${s?.end_odometer_km ?? ""}"></div></div>
-        <div class="field"><label>填写方式</label><div class="segmented" id="s-mode"><button data-v="extra" class="${!s || s.mode === "extra" ? "on" : ""}">只填漏记部分</button><button data-v="total" class="${s?.mode === "total" ? "on" : ""}">填账单总数（自动扣掉已记）</button></div></div>
         ${v.has_fuel ? html`<div class="grid-3"><div class="field"><label>加油升数</label><input class="input num" name="fuel_liters" inputmode="decimal" value="${s?.fuel_liters ?? ""}"></div>
           <div class="field"><label>加油金额</label><input class="input num" name="fuel_yuan" inputmode="decimal" value="${s?.fuel_cents != null ? s.fuel_cents / 100 : ""}"></div>
           <div class="field"><label>平均油价</label><input class="input num" name="fuel_price" inputmode="decimal" value="${s?.fuel_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
         ${v.has_elec ? html`<div class="grid-3"><div class="field"><label>充电度数</label><input class="input num" name="elec_kwh" inputmode="decimal" value="${s?.elec_kwh ?? ""}"></div>
           <div class="field"><label>充电金额</label><input class="input num" name="elec_yuan" inputmode="decimal" value="${s?.elec_cents != null ? s.elec_cents / 100 : ""}"></div>
           <div class="field"><label>平均电价</label><input class="input num" name="elec_price" inputmode="decimal" value="${s?.elec_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
-        ${s?.diff ? html`<div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>购入量补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}
-          ${s.diff.inventory ? html`<br>库存模型补差：${v.has_fuel ? num(s.diff.inventory.fuel_l ?? 0) + "L " : ""}${v.has_elec ? num(s.diff.inventory.elec_kwh ?? 0) + "kWh" : ""}（已扣表显推算量）` : ""}</div>` : ""}
+        ${s?.diff ? html`<details class="audit-fold"><summary>核对补差明细</summary><div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>购入量补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}
+          ${s.diff.inventory ? html`<br>库存模型补差：${v.has_fuel ? num(s.diff.inventory.fuel_l ?? 0) + "L " : ""}${v.has_elec ? num(s.diff.inventory.elec_kwh ?? 0) + "kWh" : ""}（已扣表显推算量）` : ""}</div></details>` : ""}
         <div class="field"><label>备注</label><input class="input" name="note" value="${s?.note || ""}" maxlength="200"></div>
         <div class="form-error"></div></div>`);
-      const getMode = bindSegmented($("#s-mode", body));
+      const getMode = bindSegmented($("#s-mode", body), mode => { $("[data-mode-note]", body).hidden = mode !== "total"; });
       const btns = [`<button class="btn btn-primary grow" data-ok>${icon("check", 18)}保存</button>`];
       if (s) btns.unshift(`<button class="btn btn-danger" data-del>${icon("trash", 18)}</button>`);
       ctx.setFoot(btns.join(""));
       $("[data-del]", ctx.foot)?.addEventListener("click", async () => {
-        await api(`/api/summaries/${s.id}`, { method: "DELETE" });
-        ctx.close();
-        emit("data-changed");
+        if (!await confirmDialog({title:"删除这条汇总？",message:"删除后会重新计算这段账期。",ok:"删除",danger:true})) return;
+        if (currentVehicle()?.id !== v.id || state.user !== account) return;
+        try { await api(`/api/summaries/${s.id}`, {method:"DELETE", headers}); ctx.close(); emit("data-changed"); }
+        catch (error) { toastError(error); }
       });
       $("[data-ok]", ctx.foot).onclick = async (e) => {
         const g = (n) => $(`[name=${n}]`, body);
@@ -701,16 +762,32 @@ function summarySheet(v, s = null) {
           elec_price: g("elec_price") ? toNum(g("elec_price").value) : null, note: g("note").value.trim(), version: s?.version,
         };
         if (!payload.start_date || !payload.end_date) return ($(".form-error", body).textContent = "请填写起止日期");
-        setLoading(e.currentTarget, true);
+        const button = e.currentTarget;
+        if (ctx.busy) return;
+        ctx.busy = true;
+        setLoading(button, true);
+        body.inert = ctx.foot.inert = true;
+        const live = () => body.isConnected && state.user === account && currentVehicle()?.id === v.id;
         try {
-          await api(s ? `/api/summaries/${s.id}` : "/api/summaries", { method: s ? "PUT" : "POST", body: payload });
+          const check = await api("/api/summaries/preview", {method:"POST",headers,body:{...payload,editing_id:s?.id}});
+          if (!live()) return;
+          const warnings = [];
+          if (check.warnings.some(w => w.endsWith("_negative"))) warnings.push("总数低于已结清量，已结清部分不会被调低。");
+          if (check.warnings.some(w => w.endsWith("_overlap"))) warnings.push("账期重叠，重复部分不会计入。");
+          if (check.new_incomplete) warnings.push(`有 ${check.new_incomplete} 个能耗区间将标记为「含汇总」，不再单独计算。`);
+          if (warnings.length && !await confirmDialog({title:"核对这次补录", message:warnings.map(esc).join("<br>"), ok:"确认保存"})) return;
+          if (!live()) return;
+          const url = (s ? `/api/summaries/${s.id}` : "/api/summaries") + "?ledger_version=" + check.ledger_version;
+          await api(url, {method:s ? "PUT" : "POST",body:payload,headers});
           ctx.close();
           emit("data-changed");
           toast("已保存汇总");
         } catch (ex) {
-          $(".form-error", body).textContent = ex.message;
+          if (live()) $(".form-error", body).textContent = ex.message;
         } finally {
-          setLoading(e.currentTarget, false);
+          ctx.busy = false;
+          body.inert = ctx.foot.inert = false;
+          setLoading(button, false);
         }
       };
     },

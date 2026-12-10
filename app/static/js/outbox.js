@@ -52,9 +52,9 @@ export async function submitEntry(url, body, uid, label, recordId = null) {
   if (!uid || state.user?.id !== uid) throw new Error("账号已变化，未提交");
   const creating = recordId == null;
   const item = { url, vehicle_id: body.vehicle_id, body, label };
-  const keepLocal = (error = null, existing_id = null) => {
-    enqueue({ ...item, error, ...(existing_id ? { existing_id } : {}) }, uid);
-    return { local: true, message: error };
+  const keepLocal = (error = null, existing_id = null, unconfirmed = !state.offlineOnly) => {
+    enqueue({ ...item, error, unconfirmed, ...(existing_id ? { existing_id } : {}) }, uid);
+    return { local: true, message: error, unconfirmed };
   };
   let result;
   try {

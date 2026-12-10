@@ -39,7 +39,9 @@ route("/admin", lazy(() => import("./me.js"), "adminPage"), { nav: "me" });
 route("/new/:kind", async ({ params, started }) => {
   const owner = state.user, vehicle = currentVehicle();
   navigate("/", { replace: true });
-  if (!vehicle || !canEdit(vehicle) || owner?.must_change_password) return;
+  if (owner?.must_change_password) return;
+  if (!vehicle) return navigate("/vehicles/new", { replace: true });
+  if (!canEdit(vehicle)) return toast(vehicle.is_archived ? "这辆车已归档，只能查看" : "你在这辆车只有查看权限");
   const home = currentRoute();
   try {
     const { openRecordForm } = await import("./record-form.js");

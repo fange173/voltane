@@ -631,6 +631,13 @@ a.list-item:hover {
   animation: sheet-up 0.32s var(--ease);
   padding-bottom: var(--safe-b);
 }
+.sheet:focus {
+  outline: none;
+}
+.sheet:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .sheet {
     background: var(--surface-1);
@@ -642,6 +649,15 @@ a.list-item:hover {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
+}
+@media (max-width: 1023px) {
+  .sheet-root {
+    top:var(--sheet-vt, 0px);
+    bottom:auto;
+    height:var(--sheet-vh, 100dvh);
+    padding-inline:env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
+  }
+  .sheet { max-height:calc(var(--sheet-vh, 100dvh) - 24px - var(--safe-t)); }
 }
 .sheet.closing {
   animation: sheet-down 0.22s var(--ease) forwards;

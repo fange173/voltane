@@ -114,7 +114,7 @@ test('首页区分历史综合、独立近期值、未覆盖里程和无法定�
     ledger_fuel_range: { distance: 730, low100: 0, high100: 1.64 }
   }}));
   assert.match(hero, /截至 (?:2025-)?10-23/);  // 跨年日期会带年份
-  for (const text of ['历史油电综合段', '后续 730 km 未计入', '独立电耗 17.32', '0–1.64 L/100km']) {
+  for (const text of ['历史折合油耗', '后续 730 km 未计入', '独立电耗 17.32', '0–1.64 L/100km']) {
     assert.ok(hero.includes(text), text);
   }
   const history = String(historyCard(v, { days: 60, elec: { per100: 20.3, distance: 2458, added: 499.04,
@@ -138,4 +138,21 @@ test('分段详情将封顶余量、桩表差额与低信号区分开，不用�
     { energy: 'elec', kind: 'short', status: 'uncertain', distance: 2, amount: .201 }] }, null));
   assert.match(low, /SOC 变化不足/);
   assert.doesNotMatch(low, /数据异常（消耗为负）/);
+});
+
+test('nextReminder ranks overdue km-only before soon/ok and excludes inactive', async () => {
+  const { nextReminder } = await import('../app/static/js/reminders.js');
+  const overdueKm = { id: 1, status: 'overdue', days_left: null, km_left: -300 };
+  const soonDate = { id: 2, status: 'soon', days_left: 5, km_left: null };
+  const okBoth = { id: 3, status: 'ok', days_left: 20, km_left: 1000 };
+  assert.equal(nextReminder([okBoth, soonDate, overdueKm]).id, 1);
+
+  const overdueLess = { id: 4, status: 'overdue', days_left: null, km_left: -100 };
+  assert.equal(nextReminder([overdueLess, overdueKm]).id, 1);
+
+  const soonLater = { id: 5, status: 'soon', days_left: 10, km_left: null };
+  const soonEarlier = { id: 6, status: 'soon', days_left: 3, km_left: null };
+  assert.equal(nextReminder([soonLater, soonEarlier]).id, 6);
+
+  assert.equal(nextReminder([{ id: 7, status: 'inactive', days_left: -10 }]), undefined);
 });

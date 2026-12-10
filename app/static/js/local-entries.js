@@ -1,6 +1,6 @@
 /* 本机待同步记录：离线入口不初始化在线路由，也不加载历史账本。 */
 import { changePending, confirmDuplicate, flush, pending } from "./outbox.js";
-import { lastOffline, on, state } from "./state.js";
+import { canEdit, offlineCanEdit, lastOffline, on, state } from "./state.js";
 import { confirmDialog, sheet, toast, toastError } from "./ui.js";
 import { $, html, money, store } from "./util.js";
 
@@ -26,15 +26,16 @@ function mountEntries(el) {
       ${rows.length ? html`<button class="btn btn-sm" data-act="export">导出本机副本</button>` : ""}</div>
       ${rows.length ? rows.map((it, i) => {
         const v = state.vehicles.find(v => v.id === it.vehicle_id);
+        const editable = state.offlineOnly ? offlineCanEdit(v?.id) : canEdit(v || null);
         return html`<article class="card stack" data-row="${i}">
           <div class="row between wrap"><strong>${it.label || "本机记录"}</strong><b class="num">${money(it.body.amount_cents)}</b></div>
           <div class="small muted">${v?.name || ("车辆 #" + it.vehicle_id)} · ${String(it.body.occurred_at || "").replace("T", " ")}</div>
           ${it.body.note ? html`<div class="small local-note">${it.body.note}</div>` : ""}
-          <div class="${it.error ? "callout warn" : "tiny muted"}">${it.error || "保存在本机，尚未收到服务器确认"}</div>
+          <div class="${it.error ? "callout warn" : "tiny muted"}">${it.error || (it.unconfirmed ? "本机已保留 · 入账待核对" : "已存本机 · 待同步")}</div>
           <div class="row wrap">
-            ${v && !it.existing_id ? html`<button class="btn btn-sm" data-act="edit">编辑</button>` : ""}
-            ${!state.offlineOnly && !it.existing_id ? html`<button class="btn btn-sm btn-soft" data-act="retry">${it.duplicate ? "确认是另一笔" : "重试同步"}</button>` : ""}
-            ${it.existing_id && !state.offlineOnly ? html`<button class="btn btn-sm" data-act="detail">核对已入账记录</button>` : ""}
+            ${editable && !it.existing_id ? html`<button class="btn btn-sm" data-act="edit">编辑</button>` : ""}
+            ${editable && !state.offlineOnly && !it.existing_id ? html`<button class="btn btn-sm btn-soft" data-act="retry">${it.duplicate ? "确认是另一笔" : "重试同步"}</button>` : ""}
+            ${v && it.existing_id && !state.offlineOnly ? html`<button class="btn btn-sm" data-act="detail">核对已入账记录</button>` : ""}
             <button class="btn btn-sm btn-ghost" data-act="remove">移除本机副本</button>
           </div></article>`;
       }) : html`<p class="callout">本账号没有待同步记录。</p>`}`);
@@ -95,7 +96,7 @@ export function offlinePage(ctx) {
   state.vid = selected?.id ?? null;
   app.innerHTML = String(html`<main class="local-page stack">
     <header class="card stack"><span class="badge warn">仅本机 · 离线</span><h1>离线记账</h1>
-      <p class="small muted">上次账号：${ctx.user.username}。只能新建草稿和查看本机待同步记录；不会打开历史账本。</p>
+      <p class="small muted">上次账号：${ctx.user.username}。新记录只存本机；历史账本需联网查看。</p>
       <button class="btn" data-reconnect>重新连接并核对账号</button></header>
     ${selected ? html`<section class="card stack"><label class="field">记到哪辆车
       <select class="input" data-vehicle>${ctx.vehicles.map(v => html`<option value="${v.id}" ${v.id === selected.id ? "selected" : ""}>${v.name}</option>`)}</select></label>

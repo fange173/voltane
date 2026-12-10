@@ -27,7 +27,7 @@ export const bindRows = (root) => bindListRows(root, openDetail);
 
 export function localTimelineRows(entries, vehicleId, filter, query) {
   return entries.filter((x) => x.vehicle_id === vehicleId).map((x) => ({
-    ...x.body, type: x.url.includes("expenses") ? "expense" : "record", pending: true, duplicate: x.duplicate, error: x.error, id: null,
+    ...x.body, type: x.url.includes("expenses") ? "expense" : "record", pending: true, unconfirmed: x.unconfirmed, duplicate: x.duplicate, error: x.error, id: null,
   })).filter(row => {
     const type = row.type === "expense" ? "expense" : row.kind;
     if (filter && filter !== "mine" && filter !== type) return false;
@@ -63,33 +63,51 @@ export async function recordsPage({ query: routeQuery, started = performance.now
   let filter = estimatedOnly ? ESTIMATED_ODO : savedFilter;
   let query = estimatedOnly ? "" : savedQuery;
   const filters = FILTERS.filter(([k]) => (k === "fuel" ? v.has_fuel : k === "charge" ? v.has_elec : true));
+  if (!filters.some(([k]) => k === filter)) filter = savedFilter = "";
+  const primary = filters.filter(([k]) => ["", "fuel", "charge", "expense"].includes(k));
+  const secondary = filters.filter(([k]) => !primary.some(([p]) => p === k));
   el.innerHTML = String(html`
     <div class="toolbar">
-      <div class="chips" id="rec-filters">${filters.map(([k, l]) => html`<button class="chip sm ${k === filter ? "on" : ""}" data-v="${k}" aria-pressed="${k === filter ? "true" : "false"}">${l}</button>`)}</div>
-      <div class="search-box"><span class="muted">${raw(icon("search", 18))}</span><input class="input" id="rec-q" placeholder="搜索地点、备注" value="${query}"></div>
+      <div class="rec-filterbar" id="rec-filters">${primary.map(([k,l]) => html`<button class="chip sm" data-v="${k}">${l}</button>`)}
+        <select class="chip sm" id="rec-extra" aria-label="其他筛选条件"><option value="">筛选…</option>${secondary.map(([k,l]) => html`<option value="${k}">${l}</option>`)}</select>
+      </div>
+      <div class="search-box"><span class="muted">${raw(icon("search",18))}</span><input class="input" id="rec-q" aria-label="搜索地点、备注" placeholder="搜索地点、备注" value="${query}"></div>
+      <button type="button" class="link-btn" id="rec-clear" hidden>清除筛选</button>
     </div>
-    ${estimatedOnly ? html`<p class="tiny muted">筛选：里程估算</p>` : ""}
-    <button class="btn btn-sm" id="rec-local">本机待同步记录</button>
-    <div id="rec-list">${skeleton(6, 64)}</div>`);
-  $("#rec-local").onclick = () => import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
-  $("#rec-filters").addEventListener("click", (e) => {
-    const c = e.target.closest("[data-v]");
-    if (!c || c.dataset.v === filter) return;
-    if (c.dataset.v === ESTIMATED_ODO) return navigate("/records?filter=" + ESTIMATED_ODO);
-    savedFilter = c.dataset.v;
-    if (estimatedOnly) {
-      savedQuery = query;
-      return navigate("/records", { replace: true });
-    }
-    filter = savedFilter;
-    $$("#rec-filters .chip").forEach((x) => {
-      x.classList.toggle("on", x === c);
-      x.setAttribute("aria-pressed", String(x === c));
+    <button class="btn btn-sm" id="rec-local" hidden></button>
+    <div id="rec-list">${skeleton(6,64)}</div>`);
+  const extra = $("#rec-extra", el), clear = $("#rec-clear", el), localButton = $("#rec-local", el);
+  localButton.onclick = () => import("./local-entries.js").then(m => m.openLocalEntries()).catch(toastError);
+  function syncControls() {
+    $$("#rec-filters button", el).forEach(b => {
+      const selected = b.dataset.v === filter;
+      b.classList.toggle("on", selected);
+      b.setAttribute("aria-pressed", String(selected));
     });
+    extra.value = secondary.some(([k]) => k === filter) ? filter : "";
+    extra.classList.toggle("on", !!extra.value);
+    clear.hidden = !(filter || query);
+  }
+  function selectFilter(value) {
+    savedFilter = value;
+    savedQuery = query;
+    if (estimatedOnly && value !== ESTIMATED_ODO) return navigate("/records", { replace:true });
+    if (!estimatedOnly && value === ESTIMATED_ODO) return navigate("/records?filter=" + ESTIMATED_ODO);
+    filter = value;
+    syncControls();
     load(true);
-  });
+  }
+  syncControls();
+  $("#rec-filters").onclick = e => {
+    const b = e.target.closest("button[data-v]");
+    if (b && b.dataset.v !== filter) selectFilter(b.dataset.v);
+  };
+  extra.onchange = () => selectFilter(extra.value);
+  clear.onclick = () => { $("#rec-q", el).value = query = savedQuery = ""; selectFilter(""); };
   $("#rec-q").addEventListener("input", debounce((e) => {
+    if (!live()) return;
     query = e.target.value.trim();
+    syncControls();
     if (!estimatedOnly && list.isConnected) savedQuery = query;
     load(true);
   }, 300));
@@ -165,7 +183,13 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     return g;
   }
   function updateHead(g) {
-    g.head.textContent = monthSummary(g.values, monthKm[g.m], { partial: Boolean(filter || query || next) });
+    const text = monthSummary(g.values, monthKm[g.m], { partial: Boolean(filter || query || next) });
+    g.head.replaceChildren(...text.split(" · ").filter(Boolean).map(part => {
+      const el = document.createElement("span");
+      el.className = "mh-part";
+      el.textContent = part;
+      return el;
+    }));
   }
   function addRows(page, local = false) {
     const months = new Map();
@@ -214,6 +238,8 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     if (!live() || !items) return;
     let entries = [], localUnreadable = false;
     try { entries = pending(owner); } catch { localUnreadable = true; }
+    localButton.hidden = !entries.length && !localUnreadable;
+    localButton.textContent = localUnreadable ? "核对本机队列" : `本机待处理 ${entries.length} 笔`;
     const local = localTimelineRows(entries, v.id, filter, query).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
     pendingCount = local.length;
     list.replaceChildren();
@@ -221,7 +247,7 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     if (localUnreadable) list.insertAdjacentHTML("afterbegin", '<p class="callout warn">无法读取本机待同步记录，下方只显示服务器结果。请勿清除网站数据。</p>');
     if (!items.length && !local.length) list.insertAdjacentHTML("beforeend", String(emptyState({
       ico: "list", title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
-      text: remoteError ? "本机待同步记录仍可从上方入口查看" : filter || query ? "换个筛选条件试试" : "点下方「＋」记第一笔，建议从一次「加满」或「状态快照」开始",
+      text: remoteError || filter || query || !canEdit(v) ? "" : "点「＋」记第一笔",
     })));
     pager = document.createElement("div");
     list.appendChild(pager);
@@ -389,13 +415,16 @@ export function detailHtml(d, v, focusSegment = null) {
   const selected = focusSegment && rawSegs.find((s) =>
     s.start_id === focusSegment.start_id && s.end_id === focusSegment.end_id && s.energy === focusSegment.energy);
   const segments = focusSegment ? (selected ? [selected] : []) : dedupeSegments(rawSegs);
+  // 先给票据事实（时间、数量、单价、金额），再给由它推出的分段能耗；进段看算式是第二层。
+  const receipt = html`<div class="card" style="margin-top:12px">${kv.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`)}</div>`;
   return html`
     <div class="detail-hero">${itemIcon(d)}<div class="grow"><div class="detail-title">${itemTitle(d)}</div>
       <div class="tiny muted row">${who}</div></div>
       ${cents != null ? html`<div class="detail-amount num">${money(cents)}</div>` : ""}</div>
     ${focusSegment && !selected ? html`<div class="callout warn" style="margin-top:12px">${raw(icon("warning", 18))}<span>所选分段已变化，请刷新能耗列表后重新选择。</span></div>` : ""}
-    ${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}
-    <div class="card" style="margin-top:12px">${kv.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`)}</div>`;
+    ${focusSegment
+      ? html`${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}${receipt}`
+      : html`${receipt}${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}`}`;
 }
 
 /** 综合段和同区间的油段重复时只显示综合段，并过滤掉无意义的 0 耗电静置段。 */
@@ -451,7 +480,7 @@ function segmentCard(s, d, v, { focused = false } = {}) {
       ${s.cost_per_km != null ? html`<span>每公里 ¥${fixed(s.cost_per_km)}</span>` : ""}
       ${s.equiv_per100 != null ? html`<span>等效油耗 ${num(s.equiv_per100)} L</span>` : ""}
       ${s.elec_share != null ? html`<span>电能占比 ${num(s.elec_share * 100, 0)}%</span>` : ""}</div>` : ""}
-    ${parts.length ? html`<div class="formula">${formula}${s.kind === "idle" ? "" : html`<div>÷ ${km(s.distance)} km × 100</div>`}</div>` : ""}
+    ${parts.length ? html`<details class="audit-fold" ${focused ? "open" : ""}><summary>计算依据</summary><div class="formula">${formula}${s.kind === "idle" ? "" : html`<div>÷ ${km(s.distance)} km × 100</div>`}</div></details>` : ""}
     ${canMark ? html`<div class="seg-marks" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
       <span class="tiny muted">标记这段的用车场景</span>
       <div class="chips wrap">${Object.entries(SEGMENT_TAGS).map(([k, l]) => html`<button class="chip sm ${s.tag === k ? "on" : ""}" data-tag="${k}">${l}</button>`)}</div>

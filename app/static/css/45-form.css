@@ -7,6 +7,10 @@
   font-weight: 700;
   min-height: 54px !important;
 }
+.big-input::placeholder {
+  font-size: 15px;
+  font-weight: 400;
+}
 .triple .input {
   padding-left: 12px;
   padding-right: 40px;
@@ -21,6 +25,11 @@
   background: transparent;
   border: 1.5px dashed var(--fg-faint);
   cursor: default;
+}
+.triple .input.derived {
+  padding-left: 10px;
+  padding-right: 38px;
+  font-size: 13px;
 }
 .triple .auto-tag {
   right: 6px;
@@ -289,3 +298,21 @@ details.more .input {
 .level-field:not(.unit-liters) .lit-wrap {
   display: none;
 }
+
+.amount-mode { align-self:flex-start; min-height:44px; }
+.time-edit { font-size:.875rem; }
+.time-edit summary { display:flex; gap:.5rem; align-items:center; min-height:44px; cursor:pointer; }
+.time-edit summary time { flex:1; font-variant-numeric:tabular-nums; }
+.time-edit summary span { color:var(--brand-strong); }
+.time-edit[open] .input { margin-top:8px; }
+.rec-form[data-charge-stage="start"] .charge-bill,
+.rec-form[data-charge-stage="start"] .soc-pair > :last-child,
+.sheet-foot [hidden], .rec-form [data-park-help][hidden] { display:none; }
+.charge-bill .tariff-note:not(.hidden) { margin-top:6px; }
+.sheet-foot:has(.save-feedback) { flex-wrap:wrap; }
+.sheet-foot .save-feedback { flex:0 0 100%; margin:0; }
+.rec-form [aria-invalid="true"] { outline:2px solid var(--danger); }
+.conflict-panel { border:1px solid var(--line-strong); border-radius:var(--radius-sm); padding:12px; }
+.conflict-panel textarea { width:100%; }
+.conflict-panel dl { margin:8px 0; }
+.conflict-panel dd { margin:2px 0 6px; overflow-wrap:anywhere; }

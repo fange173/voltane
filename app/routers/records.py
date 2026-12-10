@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, load_only
 
 from app.access import can_delete_entity, read_snapshot, require_vehicle
@@ -36,6 +36,7 @@ from app.services import (
     seal_legacy_segment_marks,
     segment_mark_note,
     summary_dict,
+    summary_from_row,
     users_map,
 )
 
@@ -814,13 +815,59 @@ def _apply_summary(s: PeriodSummary, body: SummaryIn, existing=()) -> None:
         setattr(s, k, val)
 
 
+class SummaryPreviewIn(SummaryIn):
+    editing_id: Optional[int] = Field(None, gt=0)
+
+
+@router.post("/summaries/preview", dependencies=[Depends(read_snapshot)])
+def preview_summary(body: SummaryPreviewIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Calculate using detached input only. Never flush a preview row or cache an uncommitted ledger."""
+    v, _ = require_vehicle(db, user, body.vehicle_id, "editor")
+    existing = active_summaries(db, v.id)
+    original = next((s for s in existing if s.id == body.editing_id), None)
+    if body.editing_id is not None:
+        if original is None:
+            raise HTTPException(404, "汇总不存在")
+        if body.version != original.version:
+            raise HTTPException(409, "汇总已变更，请重新打开")
+    # Only relative ordering among this vehicle's summaries matters to the engine.
+    candidate = PeriodSummary(id=body.editing_id or max((s.id for s in existing), default=0) + 1, vehicle_id=v.id)
+    others = [s for s in existing if s is not original]
+    validated = SummaryIn.model_validate(body.model_dump(exclude={"editing_id"}))
+    _apply_summary(candidate, validated, others)
+    modeled = ledger_from_session(db, v, summaries=[summary_from_row(s) for s in [*others, candidate]])
+    current = load_ledger(db, v)
+
+    def incomplete(ledger):
+        return {(s.energy, s.start_id, s.end_id) for group in
+                (ledger.fuel_segments, ledger.elec_segments, ledger.combined_segments)
+                for s in group if s.status == "incomplete"}
+
+    diff = modeled.summary_diffs[candidate.id]
+    return {"warnings": diff.get("warnings", []), "new_incomplete": len(incomplete(modeled) - incomplete(current)),
+            "ledger_version": v.data_version}
+
+
+def _claim_summary_revision(db, vehicle, ledger_version):
+    if ledger_version is None:  # older clients use the existing save contract
+        bump(vehicle)
+        return
+    # Claim exactly the revision the user reviewed, within the save transaction.
+    claimed = db.execute(update(Vehicle).where(Vehicle.id == vehicle.id, Vehicle.data_version == ledger_version)
+                         .values(data_version=Vehicle.data_version + 1)
+                         .execution_options(synchronize_session="fetch"))
+    if claimed.rowcount != 1:
+        raise HTTPException(409, "账本已更新，本次尚未保存。请重新核对后保存。")
+
+
 @router.post("/summaries")
-def create_summary(body: SummaryIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_summary(body: SummaryIn, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                   ledger_version: Optional[int] = None):
     v, _ = require_vehicle(db, user, body.vehicle_id, "editor")
     s = PeriodSummary(vehicle_id=v.id, created_by=user.id, updated_by=user.id)
     _apply_summary(s, body, active_summaries(db, v.id))
     db.add(s)
-    bump(v)
+    _claim_summary_revision(db, v, ledger_version)
     db.flush()
     log_activity(db, v.id, user, "create", "summary", s.id, f"添加了 {s.start_date:%Y-%m-%d} 至 {s.end_date:%Y-%m-%d} 的汇总")
     db.commit()
@@ -829,7 +876,8 @@ def create_summary(body: SummaryIn, user: User = Depends(get_current_user), db: 
 
 
 @router.put("/summaries/{sid}")
-def update_summary(sid: int, body: SummaryIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def update_summary(sid: int, body: SummaryIn, user: User = Depends(get_current_user), db: Session = Depends(get_db),
+                   ledger_version: Optional[int] = None):
     s = db.get(PeriodSummary, sid)
     if not s or s.deleted_at:
         raise HTTPException(404, "汇总不存在")
@@ -839,7 +887,7 @@ def update_summary(sid: int, body: SummaryIn, user: User = Depends(get_current_u
     _apply_summary(s, body, active_summaries(db, v.id))
     s.version += 1
     s.updated_by = user.id
-    bump(v)
+    _claim_summary_revision(db, v, ledger_version)
     log_activity(db, v.id, user, "update", "summary", s.id, "修改了历史汇总")
     db.commit()
     led = load_ledger(db, v)

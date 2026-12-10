@@ -12,17 +12,17 @@ import secrets
 import sqlite3
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.access import require_vehicle
+from app.access import read_snapshot, require_vehicle
 from app.auth import require_admin, get_current_user, user_brief
 from app.constants import EXPENSE_CATEGORIES, norm_charge_type
 from app.database import (
@@ -379,6 +379,8 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
     from app.routers.records import MarkIn, RecordIn, SummaryIn, _apply_summary, _check_kind, _fill
 
     v, _ = require_vehicle(db, user, vehicle_id, "owner")
+    if v.is_archived:
+        raise HTTPException(403, "车辆已归档，不能导入")
     try:
         data = json.loads((await file.read()).decode("utf-8-sig"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -476,6 +478,7 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
     db.flush()
     if mark_rows:
         manifest["segment_marks"] = [[m.end_record_id, m.energy, _import_stamp(m)] for m in mark_rows]
+    manifest["_created_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     set_setting(db, f"import:{v.id}:{batch}", json.dumps(manifest))
     bump(v)
     log_activity(db, v.id, user, "create", "import", None, f"导入 {sum(map(len, groups.values()))} 项")
@@ -483,9 +486,28 @@ async def import_json(vehicle_id: int, file: UploadFile = File(...), user: User 
     return {"batch": batch, "segment_marks": len(mark_rows), **{key: len(rows) for key, rows in groups.items()}}
 
 
+@router.get("/import/batches", dependencies=[Depends(read_snapshot)])
+def import_batches(vehicle_id: int, offset: int = Query(0, ge=0), user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """Return counts, not the row fingerprints. Old receipts have no creation timestamp."""
+    v, _ = require_vehicle(db, user, vehicle_id, "owner")
+    prefix = f"import:{v.id}:"
+    fields = ("records", "expenses", "summaries", "reminders", "segment_marks")
+    created = func.json_extract(AppSetting.value, "$._created_at")
+    # Only parse matching receipts; unrelated settings need not contain JSON.
+    rows = db.execute(select(AppSetting.key, created,
+                      *(func.json_array_length(AppSetting.value, "$." + k) for k in fields))
+                      .where(AppSetting.key.startswith(prefix)).order_by(created.desc(), AppSetting.key.desc())
+                      .offset(offset).limit(13)).all()
+    return {"items": [{"batch": key[len(prefix):], "created_at": ts, **dict(zip(fields, (n or 0 for n in ns)))}
+                      for key, ts, *ns in rows[:12]], "next_offset": offset + 12 if len(rows) > 12 else None}
+
+
 @router.delete("/import/{batch}")
 def undo_import(batch: str, vehicle_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     v, _ = require_vehicle(db, user, vehicle_id, "owner")
+    if v.is_archived:
+        raise HTTPException(403, "车辆已归档，不能撤销导入")
     receipt = db.get(AppSetting, f"import:{v.id}:{batch}")
     if not receipt:
         raise HTTPException(409, "没有可核对的批次清单，未删除任何数据")

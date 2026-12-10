@@ -1,4 +1,6 @@
 /* ui.js — 抽屉、对话框、提示条与常用小组件 */
+import { sheetHistory } from "./sheet-history.js";
+import { labelFields } from "./form-feedback.js";
 import { icon } from "./icons.js";
 import { QUALITY_LABEL } from "./state.js";
 import { $, esc, html, initial, raw } from "./util.js";
@@ -6,6 +8,38 @@ import { $, esc, html, initial, raw } from "./util.js";
 /* ---------- 抽屉 / 弹窗 ---------- */
 
 const openSheets = [];
+let sheetId = 0;
+const topSheet = () => openSheets.at(-1);
+const historyLayers = sheetHistory(window, () => !!topSheet(), force => {
+  const top = topSheet();
+  if (!top || (top.busy && !force)) return false;
+  top.close(undefined, true);
+  return true;
+});
+window.addEventListener("popstate", e => { if (historyLayers.pop()) e.stopImmediatePropagation(); }, true);
+export const navigateAfterSheets = fn => historyLayers.navigate(fn);
+// Fit the sheet to the visible viewport when the keyboard overlays the layout viewport.
+function fitSheetViewport() {
+  const vp = window.visualViewport;
+  for (const ctx of openSheets) {
+    if (vp && Math.abs(vp.scale - 1) < .02 && vp.height > 0) {
+      ctx.root.style.setProperty("--sheet-vh", vp.height + "px");
+      ctx.root.style.setProperty("--sheet-vt", vp.offsetTop + "px");
+    } else {
+      ctx.root.style.removeProperty?.("--sheet-vh");
+      ctx.root.style.removeProperty?.("--sheet-vt");
+    }
+  }
+}
+window.visualViewport?.addEventListener("resize", fitSheetViewport);
+window.visualViewport?.addEventListener("scroll", fitSheetViewport);
+function syncSheetFocus() {
+  const top = topSheet();
+  const app = document.querySelector("#app");
+  if (app) app.inert = !!top;
+  for (const s of openSheets) s.root.inert = s !== top;
+  document.body.style.overflow = top ? "hidden" : "";
+}
 
 /**
  * 打开底部抽屉（≥768 为居中弹窗）。
@@ -13,13 +47,15 @@ const openSheets = [];
  */
 export function sheet({ title = "", render, foot = null, wide = false, onClose } = {}) {
   return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const heading = "sheet-heading-" + (++sheetId);
     const root = document.createElement("div");
     root.className = "sheet-root";
     root.innerHTML = `
       <div class="sheet-scrim"></div>
-      <div class="sheet" role="dialog" aria-modal="true" style="${wide ? "max-width:760px" : ""}">
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="${heading}" tabindex="-1" style="${wide ? "max-width:760px" : ""}">
         <div class="sheet-grip"></div>
-        <div class="sheet-head"><h2>${esc(title)}</h2>
+        <div class="sheet-head"><h2 id="${heading}">${esc(title || "操作")}</h2>
           <button class="icon-btn sheet-x" aria-label="关闭">${icon("x")}</button></div>
         <div class="sheet-body"></div>
         <div class="sheet-foot hidden"></div>
@@ -29,7 +65,7 @@ export function sheet({ title = "", render, foot = null, wide = false, onClose }
     const body = $(".sheet-body", root);
     const footEl = $(".sheet-foot", root);
     let result;
-    let closed = false;
+    let closed = false, observer;
     const ctx = {
       root,
       body,
@@ -39,40 +75,68 @@ export function sheet({ title = "", render, foot = null, wide = false, onClose }
         footEl.innerHTML = String(content || "");
         footEl.classList.toggle("hidden", !content);
       },
-      close(r) {
+      close(r, fromHistory = false) {
         if (closed) return;
         closed = true;
+        observer?.disconnect();
         result = r;
+        const wasTop = topSheet() === ctx;
+        openSheets.splice(openSheets.indexOf(ctx), 1);
+        if (root.contains?.(document.activeElement)) document.activeElement?.blur?.();
+        root.inert = true;
         $(".sheet", root).classList.add("closing");
         $(".sheet-scrim", root).classList.add("closing");
-        setTimeout(() => {
-          root.remove();
-          openSheets.splice(openSheets.indexOf(ctx), 1);
-          if (!openSheets.length) document.body.style.overflow = "";
-          onClose?.(result);
-          resolve(result);
-        }, 200);
+        syncSheetFocus();
+        if (wasTop) {
+          const fallback = topSheet() ? $(".sheet",topSheet().root) :
+            [...document.querySelectorAll("#bottom-nav a.on, #sidebar a.on")].find(a => a.getClientRects().length);
+          const target = opener && opener !== document.body && opener.isConnected && !opener.closest("[inert]")
+            && opener.getClientRects().length ? opener : fallback;
+          target?.focus({preventScroll:true});
+        }
+        if (!fromHistory) historyLayers.empty();
+        onClose?.(result); // flush drafts before a form can reopen, not after its exit animation
+        setTimeout(() => { root.remove(); resolve(result); }, 200);
       },
+      dismiss() { if (!ctx.busy) ctx.close(); },
     };
     openSheets.push(ctx);
-    $(".sheet-scrim", root).addEventListener("click", () => ctx.close());
-    $(".sheet-x", root).addEventListener("click", () => ctx.close());
+    syncSheetFocus();
+    fitSheetViewport();
+    historyLayers.arm();
+    $(".sheet-scrim", root).addEventListener("click", ctx.dismiss);
+    $(".sheet-x", root).addEventListener("click", ctx.dismiss);
     bindSwipeDown(root, ctx);
     if (foot) ctx.setFoot(foot);
     render?.(body, ctx);
+    labelFields(body);
+    if (typeof MutationObserver !== "undefined") {
+      observer = new MutationObserver(changes => { if (changes.some(c => [...c.addedNodes].some(n => n.nodeType===1 && (n.matches("input,select,textarea,.field") || n.querySelector("input,select,textarea"))))) labelFields(body); });
+      observer.observe(body,{childList:true,subtree:true});
+    }
+    if (!closed && topSheet()===ctx) $(".sheet",root).focus({preventScroll:true});
   });
 }
 
 export function closeTopSheet() {
   const top = openSheets[openSheets.length - 1];
   if (top) {
-    top.close();
+    top.dismiss();
     return true;
   }
   return false;
 }
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeTopSheet();
+  const top=topSheet();
+  if (!top) return;
+  if (e.key === "Escape") { e.preventDefault(); top.dismiss(); return; }
+  if (e.key !== "Tab") return;
+  const choices = [...top.root.querySelectorAll('button:not([disabled]),a[href],input:not([disabled]),textarea:not([disabled]),select:not([disabled]),summary,[tabindex="0"]')]
+    .filter(x => x.tabIndex>=0 && x.getClientRects().length && !x.closest("[inert]"));
+  const first=choices[0], last=choices.at(-1), current=document.activeElement;
+  if (!first) { e.preventDefault(); $(".sheet",top.root).focus(); return; }
+  if (e.shiftKey && (current===first || !choices.includes(current))) {e.preventDefault();last.focus();}
+  else if (!e.shiftKey && (current===last || !top.root.contains(current))) {e.preventDefault();first.focus();}
 });
 
 /** 手机上从抓手或标题栏下拉关闭。 */
@@ -110,7 +174,8 @@ function bindSwipeDown(root, ctx) {
       if (dy > 85 || (dy > 35 && velocity > 0.45)) {
         sh.style.transition = "transform 0.28s cubic-bezier(0.22, 1.15, 0.36, 1)";
         if (scrim) scrim.style.transition = "opacity 0.22s var(--ease)";
-        ctx.close();
+        if (ctx.busy) { reset(); return; }
+        ctx.dismiss();
         y0 = null;
       } else reset();
     });
@@ -159,7 +224,7 @@ export function toast(text, { sub = "", action = null, actions = null, error = f
   const acts = actions || (action ? [action] : []);
   const el = document.createElement("div");
   el.className = "toast" + (error ? " error" : "");
-  el.innerHTML = `<div class="t-body">${esc(text)}${sub ? `<small>${esc(sub)}</small>` : ""}</div>
+  el.innerHTML = `<div class="t-body" role="${error ? "alert" : "status"}" aria-atomic="true">${esc(text)}${sub ? `<small>${esc(sub)}</small>` : ""}</div>
     ${acts.map((a, i) => `<button class="t-act" data-i="${i}">${esc(a.label)}</button>`).join("")}`;
   toastRoot.appendChild(el);
   let leaving = false;
@@ -215,6 +280,8 @@ export function switchRow(name, label, checked, sub = "") {
 
 /** 分段控件：点击切换 .on 并平滑移动滑块，返回当前值的 getter。 */
 export function bindSegmented(el, onChange) {
+  const syncPressed = () => el.querySelectorAll("button[data-v]").forEach(x => x.setAttribute("aria-pressed",String(x.classList.contains("on"))));
+  syncPressed();
   let ind = el.querySelector(".seg-ind");
   if (!ind && el.classList.contains("segmented")) {
     ind = document.createElement("span");
@@ -246,6 +313,7 @@ export function bindSegmented(el, onChange) {
     const b = e.target.closest("button[data-v]");
     if (!b || b.classList.contains("on")) return;
     el.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    syncPressed();
     sync(false);
     onChange?.(b.dataset.v);
   });
@@ -253,6 +321,8 @@ export function bindSegmented(el, onChange) {
 }
 
 export function bindChips(el, { multi = false, onChange } = {}) {
+  const sync = () => el.querySelectorAll(".chip[data-v]").forEach(x=>x.setAttribute("aria-pressed",String(x.classList.contains("on"))));
+  sync();
   el.addEventListener("click", (e) => {
     const c = e.target.closest(".chip[data-v]");
     if (!c) return;
@@ -262,6 +332,7 @@ export function bindChips(el, { multi = false, onChange } = {}) {
       el.querySelectorAll(".chip[data-v]").forEach((x) => x.classList.remove("on"));
       if (!was || !c.dataset.toggle) c.classList.add("on");
     }
+    sync();
     onChange?.(c.dataset.v, c);
   });
 }

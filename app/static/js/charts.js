@@ -55,11 +55,14 @@ function attachTooltip(el, svg, { count, xAt, content, guide = true, h, top }) {
     }
     return best;
   };
-  const show = (clientX) => {
-    const i = pick(clientX);
+  let keyboardIndex = 0;
+  const showIndex = i => {
+    keyboardIndex = i;
     const c = content(i);
     if (!c) return hide();
     tip.innerHTML = c;
+    svg.setAttribute("aria-valuenow",String(i+1));
+    svg.setAttribute("aria-valuetext",tip.textContent);
     tip.classList.remove("hidden");
     const x = xAt(i);
     const tw = tip.offsetWidth;
@@ -77,6 +80,23 @@ function attachTooltip(el, svg, { count, xAt, content, guide = true, h, top }) {
     if (line) line.style.opacity = 0;
     svg.querySelectorAll(".hl").forEach((n) => n.classList.remove("hl"));
   };
+  const show = clientX => showIndex(pick(clientX));
+  if (count > 0) {
+    // A slider exposes each plotted value without requiring precision dragging.
+    svg.setAttribute("tabindex","0");
+    svg.setAttribute("role","slider");
+    svg.setAttribute("aria-label",(el.closest(".card")?.querySelector(".card-title")?.textContent || "图表") + "，方向键查看数据");
+    svg.setAttribute("aria-valuemin","1");
+    svg.setAttribute("aria-valuemax",String(count));
+    svg.setAttribute("aria-valuenow","1");
+    svg.addEventListener("focus",()=>showIndex(keyboardIndex));
+    svg.addEventListener("blur",hide);
+    svg.addEventListener("keydown",e=>{
+      const i={ArrowLeft:keyboardIndex-1,ArrowDown:keyboardIndex-1,ArrowRight:keyboardIndex+1,ArrowUp:keyboardIndex+1,Home:0,End:count-1}[e.key];
+      if(i===undefined){if(e.key==="Escape")hide();return;}
+      e.preventDefault();showIndex(Math.max(0,Math.min(count-1,i)));
+    });
+  }
   svg.addEventListener("pointermove", (e) => show(e.clientX));
   svg.addEventListener("pointerdown", (e) => show(e.clientX));
   svg.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && hide());

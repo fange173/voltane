@@ -1,5 +1,4 @@
 /* home.js — 概览：最近能耗、本期 KPI、快捷记录、待确认、提醒、提车至今、最近记录 */
-import { bindSparkTooltip, sparkline } from "./sparkline.js";
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
 import { listen, openQuickAdd, resetView, setAside, setNav, setTitle, view } from "./shell.js";
@@ -15,7 +14,7 @@ let overviewRequestId = 0;
 const HINT = {
   statement_reconciled: "完整总账已补齐该期间缺量，仅提供长期粗估",
   need_start: "还没有记录：先记一条「状态快照」或一次「加满」作为起点",
-  need_full: "还没有满到满区间；两次加满并记下升数、里程后可独立核算油耗",
+  need_full: "两次加满并记下升数、里程后，就能算油耗。",
   missed: "区间内已标记漏记，没有足以补齐缺口的账单，无法计算",
   balance_conflict: "桩表与库存读数无法对平，不显示负能耗率",
   net_gain: "本段电量净回升，不能只凭 SOC 判断是回充还是漏充",
@@ -43,6 +42,8 @@ export async function homePage({ started = performance.now() } = {}) {
   let renderedJson = "";
   const cacheAllowed = Boolean(owner?.id && v.cache_scope && !owner.must_change_password);
   const cached = cacheAllowed ? store.get(cacheKey(v, initRange), null) : null;
+  let receivedAt = cached ? store.get(cacheKey(v,initRange) + ":time", null) : null;
+  let shownRange = cached?.range?.key;
   let asideDirty = true;
   listen("data-changed", () => { asideDirty = true; load(); });
   listen("vehicle-changed", () => homePage());
@@ -50,6 +51,10 @@ export async function homePage({ started = performance.now() } = {}) {
     const vv = currentVehicle();
     if (!vv) return;
     const range = pref("home_range", "month");
+    if (hasRendered && shownRange !== range) {
+      hasRendered = false; receivedAt = null; renderedJson = "";
+      el.innerHTML = String(skeleton(3,96));
+    }
     const id = ++overviewRequestId;
     const isCurrent = () => id === overviewRequestId && onPage();
     try {
@@ -57,6 +62,10 @@ export async function homePage({ started = performance.now() } = {}) {
         headers: owner?.id ? { "X-Voltane-Account": String(owner.id) } : {},
       });
       if (isCurrent()) {
+        el.querySelector("[data-overview-retry]")?.remove();
+        receivedAt = Date.now();
+        shownRange = range;
+        if (cacheAllowed) store.set(cacheKey(vv,range) + ":time",receivedAt);
         const nextJson = JSON.stringify(d);
         if (!hasRendered || nextJson !== renderedJson) {
           if (cacheAllowed) store.set(cacheKey(vv, range), d);
@@ -78,8 +87,13 @@ export async function homePage({ started = performance.now() } = {}) {
           forgetVehicle(vv.id);
           return;
         }
-        if (hasRendered) toastError(e);
-        else el.innerHTML = String(emptyState({ ico: "warning", title: "加载失败", text: e.message }));
+        if (!hasRendered) el.replaceChildren();
+        el.querySelector("[data-overview-retry]")?.remove();
+        const retry = document.createElement("button");
+        retry.type = "button"; retry.className = "btn btn-block"; retry.dataset.overviewRetry = "";
+        retry.textContent = hasRendered ? (receivedAt ? "上次更新 " + fmtDate(new Date(receivedAt), {time:true}) : "上次数据") + " · 重试" : "账本暂未加载 · 重试";
+        retry.onclick = () => { retry.disabled = true; load(); };
+        el.prepend(retry);
       }
     }
   };
@@ -140,11 +154,11 @@ function render(el, v, d, reload) {
   const reminders = remindersCard(d.reminders);
   const history = historyCard(v, d.history);
   el.innerHTML = String(html`
-    ${d.in_progress.map((r) => chargingCard(r))}
+    ${d.in_progress.map((r) => chargingCard(r, editable))}
     <div class="home-grid">
       <div class="home-main stack">
         ${heroCard(v, d)}
-        <div class="row between range-row">
+        <section class="period-summary stack" aria-label="本期账单"><div class="row between range-row">
           <div class="segmented range-seg" id="range-seg">${RANGES.map(([k, l]) => html`<button data-v="${k}" class="${k === d.range.key ? "on" : ""}">${l}</button>`)}</div>
         </div>
         ${emptyMonth ? html`<div class="card empty-month-bar">
@@ -159,12 +173,14 @@ function render(el, v, d, reload) {
             ${perKmCard(p, prev, true)}
             ${perKmCard(p, prev, false)}
           </div>`}
+        </section>
+        ${pending}${reminders}
+        <div class="section-title"><span>最近记录</span><a data-link href="/records" class="link-btn">全部</a></div>
+        ${d.recent.length ? html`<div class="card flush list" id="recent">${d.recent.map((it) => itemRow(it))}</div>`
+          : html`<div class="card">${emptyState({ ico: "list", title: "还没有记录", text: editable ? "点「＋」记第一笔" : "" })}</div>`}
       </div>
-      ${pending || reminders || history ? html`<div class="home-side stack">${pending}${reminders}${history}</div>` : ""}
+      ${history ? html`<div class="home-side stack">${history}</div>` : ""}
     </div>
-    <div class="section-title"><span>最近记录</span><a data-link href="/records" class="link-btn">全部</a></div>
-    ${d.recent.length ? html`<div class="card flush list" id="recent">${d.recent.map((it) => itemRow(it))}</div>`
-      : html`<div class="card">${emptyState({ ico: "list", title: "还没有记录", text: HINT.need_start })}</div>`}
   `);
   bindSegmented($("#range-seg", el), (k) => {
     savePref("home_range", k);
@@ -195,19 +211,16 @@ function render(el, v, d, reload) {
     toast("已隐藏，可在「我的」里重新打开");
   });
   $$("[data-rem]", el).forEach((b) => b.addEventListener("click", () => navigate("/reminders")));
-  $$("[data-spark-key]", el).forEach((box) => {
-    const k = box.dataset.sparkKey;
-    bindSparkTooltip(box, d.spark?.[k], k === "fuel" ? "L" : "kWh");
-  });
+
 }
 
-function chargingCard(r) {
+function chargingCard(r, editable) {
   const mins = Math.max(0, Math.round((Date.now() - parseLocal(r.occurred_at).getTime()) / 60000));
   return html`<div class="charging-card">
     <span class="pulse-dot"></span>
     <div class="grow"><b>充电中 · 已 ${durationText(mins)}</b>
       <div class="tiny">${fmtDate(r.occurred_at, { time: true })} 开始${r.soc_before_pct != null ? ` · 开始电量 ${num(r.soc_before_pct, 0)}%` : ""}${r.place_name ? " · " + r.place_name : ""}</div></div>
-    <button class="btn btn-sm" data-finish="${r.id}">结束充电</button></div>`;
+    ${editable ? html`<button class="btn btn-sm" data-finish="${r.id}">结束充电</button>` : ""}</div>`;
 }
 
 function quantityCard(p, energy) {
@@ -231,7 +244,7 @@ function perKmCard(p, prev, energyOnly) {
   const comparable = prev && prev.mileage_known !== false && prev.mileage >= MIN_KM && !prev.energy_cost_missing;
   return kpi(energyOnly ? "每公里补能支出" : "每公里总成本", value == null ? "—" : "¥" + fixed(value), "",
     changeTag(value, comparable ? prev[key] : null), energyOnly ? "coin" : "receipt",
-    costMissing ? `${costMissing} 笔补能金额未填` : "", "", energyOnly ? "" : HELP_CPK);
+    costMissing ? `${costMissing} 笔补能金额未填` : energyOnly ? "" : "含摊销", "", energyOnly ? "" : HELP_CPK);
 }
 
 function costCard(p, prev) {
@@ -253,7 +266,7 @@ function costCard(p, prev) {
   if (p.summary_cents) parts.push("含汇总分摊");
   return kpi(energyOnly ? "本期油电实付" : "本期实付", value, "",
     !missing && !prev?.energy_cost_missing && value !== "—" ? changeTag(amount, prev?.[key], { min: MIN_CENTS }) : "", "wallet", parts.join(" · "), "", "",
-    html`<button type="button" class="cost-scope-toggle" aria-label="${energyOnly ? "切换为本期实付" : "切换为本期油电实付"}" ${costScopeSaving ? "disabled" : ""}>切换</button>`);
+    html`<button type="button" class="cost-scope-toggle" aria-label="${energyOnly ? "切换为本期实付" : "切换为本期油电实付"}" ${costScopeSaving ? "disabled" : ""}>${energyOnly ? "看全部" : "看油电"}</button>`);
 }
 
 function bindCostCard(el) {
@@ -336,19 +349,14 @@ export function heroCard(v, d) {
   let tipText = "";
   if (paired) {
     const factor = v.calc_settings?.kwh_per_l ?? 8.9;
-    body = html`<div class="big-pair">${bigNum(c.equiv_per100, "折合油耗", "L", "combined", c.quality)}
-      <div class="big-side">${componentMetric("油耗", c.per100, "L/100km", "fuel-c")}
-        ${componentMetric("电耗", c.elec_per100, "kWh/100km", "elec-c")}</div></div>`;
-    const oilRange = rangeText(c, "L");
-    tipText = [scopeText(c), oilRange && `油耗${oilRange}`, `折合公式：油耗 + 电耗 ÷ ${factor}（1 L 油 = ${factor} kWh 电）`].filter(Boolean).join("；");
-    foot = [
-      scopeText(c),
-      c.uncovered_km > 0 && `后续 ${km(c.uncovered_km)} km 未计入`,
-      c.elec_share != null && `电能 ${num(c.elec_share * 100, 0)}%`,
-      c.cost_per_km != null && `¥${fixed(c.cost_per_km)}/km`,
-    ];
+    body = html`<div class="hero-reading"><strong class="big-val num">${num(c.equiv_per100)}</strong><span>L/100 km</span></div>`;
+    const start = c.start_ts || c.from_ts, end = c.end_ts || c.to_ts;
+    foot = [start && fmtDate(start), end && "截至 " + fmtDate(end), c.uncovered_km > 0 && "后续 " + km(c.uncovered_km) + " km 未计入"];
+    tipText = [scopeText(c), "同段油耗 " + num(c.per100) + " L/100 km · 电耗 " + num(c.elec_per100) + " kWh/100 km",
+      rangeText(c,"L"), "折合油耗 = 油耗 + 电耗 ÷ " + factor,
+      c.elec_share != null && "电能占比 " + num(c.elec_share*100,0) + "%", c.cost_per_km != null && "每公里 ¥" + fixed(c.cost_per_km)].filter(Boolean).join("；");
   } else {
-    body = html`<div class="big-pair">${sources.map(([key, label, unit]) => {
+    body = html`<div class="big-pair">${available.map(([key, label, unit]) => {
       const x = L[key];
       const end = x.end_ts || x.to_ts;
       const meta = [end && `截至 ${fmtDate(end)}`, rangeText(x, unit)].filter(Boolean).join(" · ");
@@ -378,14 +386,9 @@ export function heroCard(v, d) {
     }
   }
   const t = !hybrid && v.has_elec && L.elec_totals;
-  const sparks = sources.flatMap(([key, label]) => {
-    const pts = (d.spark[key] || []).filter((x) => x.per100 != null);
-    if (pts.length < 2) return [];
-    return html`<div class="hero-spark" data-spark-key="${key}"><span class="tiny"><i class="lg-dot ${key}"></i>${label}趋势</span>
-      ${raw(sparkline(pts.map((x) => x.per100), { color: key, w: 240, hollow: pts.map((x) => x.quality !== "A") }))}</div>`;
-  });
+  const independent = paired && L.elec?.per100 != null && (L.elec.end_ts || L.elec.to_ts) > c.end_ts;
   let title;
-  if (paired) title = c.uncovered_km > 0 ? "历史油电综合段" : (c.scope === "segment" ? "综合能耗" : "综合粗估");
+  if (paired) title = c.uncovered_km > 0 ? "历史折合油耗" : "折合油耗";
   else if (!available.length) title = "能耗数据不足";
   else if (available.length > 1) title = "近期能耗";
   else {
@@ -393,17 +396,18 @@ export function heroCard(v, d) {
     title = L[key].quality === "C" ? `${label}粗估` : `近期${label}`;
   }
   return html`<section class="card hero">
-    <div class="row between"><span class="card-title">${title}${tipText ? helpTip(tipText, `${title}说明`) : ""}</span><a class="hero-link" data-link href="/stats/energy">详情 ›</a></div>
+    <div class="row between"><span class="card-title">${title}</span>${paired ? qTag(c.quality,null,true) : ""}</div>
     ${body}
-    ${foot.some(Boolean) ? html`<div class="hero-foot hero-pills">${foot.filter(Boolean).map((s) => html`<span class="hero-pill">${s}</span>`)}</div>` : ""}
-    ${paired && L.elec?.per100 != null && (L.elec.end_ts || L.elec.to_ts) > c.end_ts
-      ? html`<p class="hero-scope">独立电耗 ${num(L.elec.per100)} kWh/100km · ${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}
+    ${foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
+    ${independent ? html`<p class="latest-electric"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km · 截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</p>` : ""}
+    ${tipText || L.ledger_fuel_range || t ? html`<details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
+    ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}
     ${L.ledger_fuel_range ? html`<p class="hero-scope">建账区间油耗 · ${km(L.ledger_fuel_range.distance)} km：
       仅能估算 ${num(L.ledger_fuel_range.low100)}–${num(L.ledger_fuel_range.high100)} L/100km（油表误差）</p>` : ""}
     ${t && (t.overall || t.drive || t.idle) ? html`<div class="hero-period"><p class="tiny muted">${fmtDate(d.range.from)} – ${fmtDate(d.range.to)}</p><div class="big-side">
       ${componentMetric("行驶电耗", t.drive?.per100, "kWh/100km")}${componentMetric("综合电耗（含静置）", t.overall?.per100, "kWh/100km")}
       ${t.idle?.unresolved_count && !t.idle.amount ? html`<span class="tiny muted">静置耗电不可分辨</span>` : t.idle ? componentMetric(t.idle.estimated_amount > 0 && !(t.idle.measured_amount > 0) ? "估算静置" : "静置耗电", t.idle.amount, "kWh") : ""}</div></div>` : ""}
-    ${sparks.length ? html`<div class="hero-sparks">${sparks}</div>` : ""}
+    <a class="link-btn" data-link href="/stats/energy">能耗统计 ›</a></details>` : ""}
   </section>
   ${hint ? html`<div class="callout ${hintKind === "fuel" ? "fuel" : "elec"}">${raw(icon("sparkle", 18))}<span class="grow">${hint}</span>
     ${editable && hintKind ? html`<button class="btn btn-sm ${hintKind === "fuel" ? "btn-fuel" : "btn-elec"}" data-hero-action="${hintKind}">${hintKind === "fuel" ? "记加油" : "记充电"}</button>` : ""}</div>` : ""}`;
@@ -470,10 +474,9 @@ export function historyCard(v, h) {
       <div><span class="muted tiny">累计实付</span><b class="num">${h.energy_cost_missing && !h.total_cents ? "—" : money(h.total_cents)}</b>
         ${h.energy_cost_missing ? html`<small>${h.total_cents ? "已知小计，" : ""}${h.energy_cost_missing} 笔补能金额未填</small>` : ""}</div>
       <div><span class="muted tiny">每公里成本（含摊销）</span><b class="num">${h.mileage_known !== false && !h.energy_cost_missing && h.total_cost_per_km != null ? "¥" + fixed(h.total_cost_per_km) : "—"}</b></div>
-      ${rows}
     </div>
+    ${rows.length ? html`<details class="audit-fold"><summary>看能耗构成</summary><div class="history-grid">${rows}</div></details>` : ""}
     ${h.summary_before_cents ? html`<p class="tiny muted">另有记账前的历史汇总 ${money(h.summary_before_cents, { digits: 0 })}，那段里程未知，没有计入每公里成本</p>` : ""}
-    ${h.fuel || h.elec ? html`<p class="tiny muted">按${h.scope === "delivery" ? "提车" : "记账"}以来的${v.has_fuel && v.has_elec ? "加油、充电" : v.has_fuel ? "加油" : "充电"}总量粗略折算，仅供参考</p>` : ""}
   </div>`;
 }
 

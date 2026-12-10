@@ -11,6 +11,14 @@ export { reminderRow };
 
 let scope = "vehicle";
 
+export function nextReminder(active) {
+  const rank = {overdue:0, soon:1, ok:2};
+  return active.filter(r => r.status !== "inactive").sort((a,b) =>
+    (rank[a.status] ?? 3) - (rank[b.status] ?? 3) ||
+    (a.days_left ?? Infinity) - (b.days_left ?? Infinity) ||
+    (a.km_left ?? Infinity) - (b.km_left ?? Infinity))[0];
+}
+
 export async function remindersPage() {
   resetView();
   setNav("reminders");
@@ -34,13 +42,13 @@ export async function remindersPage() {
     const box = $("#rem-list");
     if (!box) return;
     if (!list.length) {
-      box.innerHTML = String(emptyState({ ico: "bell", title: "还没有提醒", text: "保险、年检、保养、轮胎……按日期或里程提醒，哪个先到算哪个" }));
+      box.innerHTML = String(emptyState({ ico: "bell", title: "还没有提醒", text: "可按日期或里程提醒。" }));
       return;
     }
     const groups = [["overdue", "已过期"], ["soon", "即将到期"], ["ok", "正常"], ["inactive", "已停用"]];
     const active = list.filter((r) => r.status !== "inactive");
     const urgent = active.filter((r) => r.status === "overdue" || r.status === "soon").length;
-    const nextItem = active.slice().sort((a, b) => (a.days_left ?? 99999) - (b.days_left ?? 99999))[0];
+    const nextItem = nextReminder(active);
     box.innerHTML = String(html`
       <div class="card rem-summary">
         <span class="ico ${urgent ? "warn" : "brand"}">${raw(icon("bell", 20))}</span>
