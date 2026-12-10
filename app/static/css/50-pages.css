@@ -594,6 +594,9 @@
   padding: 12px 14px;
   margin-bottom: 12px;
 }
+.month-report .audit-fold {
+  margin: -4px 0 8px;
+}
 .report-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -1031,6 +1034,6 @@ label.btn input[hidden] {
 }
 #charge-calibration,#c-fuel,#c-elec,#seg-list { scroll-margin-top:calc(var(--top-h) + var(--safe-t) + 10px); }
 @media (any-pointer:coarse) {
-  .rec-filterbar .chip, .rec-form .chip, .sheet-x, .rec-form .link-btn, .audit-fold > summary { min-height:44px; }
+  .rec-filterbar .chip, .rec-form .chip, .sheet-x, .rec-form .link-btn, .audit-fold > summary, .card-fold-bar > .card-more-link { min-height:44px; }
   .sheet-x { min-width:44px; }
 }

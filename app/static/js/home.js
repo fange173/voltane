@@ -1,6 +1,7 @@
 /* home.js — 概览：最近能耗、本期 KPI、快捷记录、待确认、提醒、提车至今、最近记录 */
 import { icon } from "./icons.js";
 import { navigate } from "./router.js";
+import { sparkline } from "./sparkline.js";
 import { listen, openQuickAdd, resetView, setAside, setNav, setTitle, view } from "./shell.js";
 import { canEdit, currentVehicle, emit, forgetVehicle, pref, savePref, state } from "./state.js";
 import { bindRows, itemRow, reminderRow, showDetail } from "./list-rows.js";
@@ -346,6 +347,11 @@ export function heroCard(v, d) {
   const paired = c && c.equiv_per100 != null;
   const sources = [["fuel", "油耗", "L"], ["elec", "电耗", "kWh"]].filter(([key]) => v["has_" + key]);
   const available = sources.filter(([key]) => L[key].per100 != null);
+  const microSpark = (key, w, h) => {
+    const pts = (d.spark?.[key] || []).filter((x) => x.per100 != null);
+    if (pts.length < 2) return "";
+    return html`<span class="hero-micro-spark" aria-hidden="true">${raw(sparkline(pts.map((x) => x.per100), { color: key, w, h, hollow: pts.map((x) => x.quality !== "A") }))}</span>`;
+  };
   let tipText = "";
   if (paired) {
     const factor = v.calc_settings?.kwh_per_l ?? 8.9;
@@ -355,6 +361,22 @@ export function heroCard(v, d) {
     tipText = [scopeText(c), "同段油耗 " + num(c.per100) + " L/100 km · 电耗 " + num(c.elec_per100) + " kWh/100 km",
       rangeText(c,"L"), "折合油耗 = 油耗 + 电耗 ÷ " + factor,
       c.elec_share != null && "电能占比 " + num(c.elec_share*100,0) + "%", c.cost_per_km != null && "每公里 ¥" + fixed(c.cost_per_km)].filter(Boolean).join("；");
+  } else if (available.length === 1) {
+    const [key, label, unit] = available[0];
+    const x = L[key];
+    const end = x.end_ts || x.to_ts;
+    const meta = [end && `截至 ${fmtDate(end)}`, rangeText(x, unit)].filter(Boolean).join(" · ");
+    body = html`<div class="hero-main-row"><div>${bigNum(x.per100, x.stocks_known === false ? (key === "elec" ? "购电量折算" : "购油量折算") : label, unit, key, x.quality)}
+      ${meta ? html`<p class="hero-scope">${meta}</p>` : ""}</div>${microSpark(key, 96, 34)}</div>`;
+    const tips = sources.map(([k, lbl]) => {
+      const s = scopeText(L[k]);
+      return s ? `${lbl}：${s}` : "";
+    }).filter(Boolean);
+    tipText = tips.join("；");
+    if (!hybrid) {
+      if (x.distance != null) foot.push(`覆盖 ${km(x.distance)} km`);
+      if (x.cost_per_km != null) foot.push(`¥${fixed(x.cost_per_km)}/km`);
+    }
   } else {
     body = html`<div class="big-pair">${available.map(([key, label, unit]) => {
       const x = L[key];
@@ -399,15 +421,18 @@ export function heroCard(v, d) {
     <div class="row between"><span class="card-title">${title}</span>${paired ? qTag(c.quality,null,true) : ""}</div>
     ${body}
     ${foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
-    ${independent ? html`<p class="latest-electric"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km · 截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</p>` : ""}
-    ${tipText || L.ledger_fuel_range || t ? html`<details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
-    ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}
-    ${L.ledger_fuel_range ? html`<p class="hero-scope">建账区间油耗 · ${km(L.ledger_fuel_range.distance)} km：
-      仅能估算 ${num(L.ledger_fuel_range.low100)}–${num(L.ledger_fuel_range.high100)} L/100km（油表误差）</p>` : ""}
-    ${t && (t.overall || t.drive || t.idle) ? html`<div class="hero-period"><p class="tiny muted">${fmtDate(d.range.from)} – ${fmtDate(d.range.to)}</p><div class="big-side">
-      ${componentMetric("行驶电耗", t.drive?.per100, "kWh/100km")}${componentMetric("综合电耗（含静置）", t.overall?.per100, "kWh/100km")}
-      ${t.idle?.unresolved_count && !t.idle.amount ? html`<span class="tiny muted">静置耗电不可分辨</span>` : t.idle ? componentMetric(t.idle.estimated_amount > 0 && !(t.idle.measured_amount > 0) ? "估算静置" : "静置耗电", t.idle.amount, "kWh") : ""}</div></div>` : ""}
-    <a class="link-btn" data-link href="/stats/energy">能耗统计 ›</a></details>` : ""}
+    ${independent ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km · 截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</span>${microSpark("elec", 76, 26)}</div>` : ""}
+    ${tipText || L.ledger_fuel_range || t ? html`<div class="card-fold-bar">
+      <details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
+      ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}
+      ${L.ledger_fuel_range ? html`<p class="hero-scope">建账区间油耗 · ${km(L.ledger_fuel_range.distance)} km：
+        仅能估算 ${num(L.ledger_fuel_range.low100)}–${num(L.ledger_fuel_range.high100)} L/100km（油表误差）</p>` : ""}
+      ${t && (t.overall || t.drive || t.idle) ? html`<div class="hero-period"><p class="tiny muted">${fmtDate(d.range.from)} – ${fmtDate(d.range.to)}</p><div class="big-side">
+        ${componentMetric("行驶电耗", t.drive?.per100, "kWh/100km")}${componentMetric("综合电耗（含静置）", t.overall?.per100, "kWh/100km")}
+        ${t.idle?.unresolved_count && !t.idle.amount ? html`<span class="tiny muted">静置耗电不可分辨</span>` : t.idle ? componentMetric(t.idle.estimated_amount > 0 && !(t.idle.measured_amount > 0) ? "估算静置" : "静置耗电", t.idle.amount, "kWh") : ""}</div></div>` : ""}
+      </details>
+      <a class="card-more-link" data-link href="/stats/energy">能耗统计 ›</a>
+    </div>` : ""}
   </section>
   ${hint ? html`<div class="callout ${hintKind === "fuel" ? "fuel" : "elec"}">${raw(icon("sparkle", 18))}<span class="grow">${hint}</span>
     ${editable && hintKind ? html`<button class="btn btn-sm ${hintKind === "fuel" ? "btn-fuel" : "btn-elec"}" data-hero-action="${hintKind}">${hintKind === "fuel" ? "记加油" : "记充电"}</button>` : ""}</div>` : ""}`;
@@ -452,8 +477,8 @@ function bindPending(el, v, items) {
 
 function remindersCard(list) {
   if (!list?.length) return "";
-  return html`<div class="card flush"><div class="card-head" style="padding:14px 16px 0"><span class="card-title">${raw(icon("bell", 18))}用车提醒</span><a class="link-btn" data-link href="/reminders">全部</a></div>
-    <div class="list">${list.map((r) => reminderRow(r, { compact: true }))}</div></div>`;
+  return html`<div class="section-title"><span>用车提醒</span><a class="link-btn" data-link href="/reminders">全部</a></div>
+    <div class="card flush list">${list.map((r) => reminderRow(r, { compact: true }))}</div>`;
 }
 
 export function historyCard(v, h) {
@@ -475,8 +500,11 @@ export function historyCard(v, h) {
         ${h.energy_cost_missing ? html`<small>${h.total_cents ? "已知小计，" : ""}${h.energy_cost_missing} 笔补能金额未填</small>` : ""}</div>
       <div><span class="muted tiny">每公里成本（含摊销）</span><b class="num">${h.mileage_known !== false && !h.energy_cost_missing && h.total_cost_per_km != null ? "¥" + fixed(h.total_cost_per_km) : "—"}</b></div>
     </div>
-    ${rows.length ? html`<details class="audit-fold"><summary>看能耗构成</summary><div class="history-grid">${rows}</div></details>` : ""}
-    ${h.summary_before_cents ? html`<p class="tiny muted">另有记账前的历史汇总 ${money(h.summary_before_cents, { digits: 0 })}，那段里程未知，没有计入每公里成本</p>` : ""}
+    <div class="card-fold-bar">
+      ${rows.length ? html`<details class="audit-fold"><summary>看能耗构成</summary><div class="history-grid">${rows}</div></details>` : ""}
+      <a class="card-more-link" data-link href="/stats/cost">花费统计 ›</a>
+    </div>
+    ${h.summary_before_cents ? html`<p class="tiny muted">另含记账前汇总 ${money(h.summary_before_cents, { digits: 0 })}（里程未知，未计入每公里成本）</p>` : ""}
   </div>`;
 }
 

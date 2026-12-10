@@ -52,9 +52,8 @@ def test_static_release_graph_and_legacy_endpoints(_app):
         r = _app.get(path)
         assert path in files and r.status_code == 200 and "immutable" in r.headers["cache-control"]
         todo.extend(re.findall(r'from "\./([\w-]+)\.js"', r.text))
-    # Home no longer plots sparklines. Its basis drawer and sheet navigation stay light.
-    assert {"list-rows", "ui", "sheet-history", "form-feedback"} <= seen
-    assert "sparkline" not in seen and base + "js/sparkline.js" in files
+    # Home plots only the lightweight inline sparkline; full charts and forms stay lazy-loaded.
+    assert {"list-rows", "sparkline", "ui", "sheet-history", "form-feedback"} <= seen
     assert not seen.intersection({"records", "reminders", "stats", "charts", "record-form"})
     for name in ("record-form", "local-entries", "stats", "auth"):
         assert base + "js/" + name + ".js" in files
