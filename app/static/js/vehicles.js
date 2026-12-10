@@ -201,7 +201,7 @@ function step3(st) {
       <p class="tiny muted">油量、电量不确定可以不填；填了的话，下次加油或充电时就能算出第一段能耗。</p>` : ""}
     ${s.mode === "existing" ? html`
       <details class="more" ${s.delivery_odo != null || st.v.delivery_date ? "open" : ""}><summary>${raw(icon("down", 16))}提车信息（记得就填，可跳过）</summary>
-        <p class="tiny muted">提车日期和提车里程都填了，才能算「提车至今」的里程和粗略能耗；二手车或记不清就跳过，不影响以后的记录。</p>
+        <p class="tiny muted">填提车日期和里程可算「提车至今」，记不清可跳过。</p>
         <div class="grid-2"><div class="field"><label>提车日期</label><input class="input" type="date" name="delivery_date" value="${st.v.delivery_date || ""}" max="${todayISO()}"></div>
           <div class="field"><label>提车里程</label><div class="input-wrap"><input class="input num" name="delivery_odo" inputmode="numeric" value="${s.delivery_odo ?? ""}" placeholder="新车一般 0–50"><span class="unit">km</span></div></div></div>
         ${hasFuel(t) ? html`<div class="grid-3"><div class="field"><label>出厂自带油</label><div class="input-wrap"><input class="input num" name="factory_fuel_l" inputmode="decimal" value="${st.v.factory_fuel_l}"><span class="unit">L</span></div></div>
@@ -209,7 +209,7 @@ function step3(st) {
           <div class="field"><label>花了</label><div class="input-wrap"><input class="input num" name="delivery_fill_yuan" inputmode="decimal" value="${s.delivery_fill_yuan ?? ""}"><span class="unit">元</span></div></div></div>` : ""}
       </details>
       <details class="more" ${Object.keys(st.summary).length ? "open" : ""}><summary>${raw(icon("down", 16))}历史汇总（可选）</summary>
-        <p class="tiny muted">之前没逐条记的加油、充电，知道大概总数就填，只用于花费统计和长期粗略能耗。来源：家充桩 App 累计度数、电费账单、支付宝/微信账单里搜「加油」「充电」。</p>
+        <p class="tiny muted">未逐笔记录的油电可填总数，用于花费与长期粗估。</p>
         <div class="field"><label>从哪天开始算</label><input class="input" type="date" name="s_start" value="${st.summary.s_start ?? ""}" max="${todayISO()}"><span class="hint">不填就从提车日期第二天开始；没填提车日期时必须填</span></div>
         ${hasFuel(t) ? html`<div class="grid-3"><div class="field"><label>加油合计</label><div class="input-wrap"><input class="input num" name="s_fuel_yuan" inputmode="decimal" value="${st.summary.s_fuel_yuan ?? ""}"><span class="unit">元</span></div></div>
           <div class="field"><label>或升数</label><div class="input-wrap"><input class="input num" name="s_fuel_l" inputmode="decimal" value="${st.summary.s_fuel_l ?? ""}"><span class="unit">L</span></div></div>
@@ -435,7 +435,7 @@ export async function vehiclePage() {
         ${health.latest_odo != null ? html`<div><span>当前里程</span><b class="num">${km(health.latest_odo)} km</b></div>` : ""}
         ${v.has_fuel ? html`<div><span>油箱</span><b class="num">${v.tank_capacity_l ? num(v.tank_capacity_l) + " L" : "未填"}</b></div>` : ""}
         ${v.has_elec ? html`<div><span>电池</span><b class="num">${v.battery_usable_kwh ? num(v.battery_usable_kwh) + " kWh" : "未填"}</b></div>` : ""}
-        ${v.has_elec ? html`<div><span>每充 1%（含充损）</span><b class="num">${health.k != null ? fixed(health.k, 3) + " kWh" : "–"}</b></div>` : ""}
+        ${v.has_elec ? html`<div><span>每 1% 桩侧用电</span><b class="num">${health.k != null ? fixed(health.k, 3) + " kWh" : "–"}</b></div>` : ""}
       </div>
       ${v.is_archived ? html`<div class="callout">${raw(icon("info", 16))}这辆车已归档，只能查看</div>` : ""}
     </div>
@@ -446,14 +446,14 @@ export async function vehiclePage() {
         <div class="card">
           <div class="coverage">${Object.entries(cov).map(([k, c]) => html`<div class="cov-item"><div class="row between"><span class="small">${k === "fuel" ? "油耗" : "电耗"}精确覆盖</span><b class="num">${c != null ? num(c * 100, 0) + "%" : "–"}</b></div>
             <div class="progress ${c != null && c > 0.6 ? "ok" : "soon"}"><i style="width:${(c || 0) * 100}%"></i></div></div>`)}
-            <p class="tiny muted">正式建账以来（${km(health.ledger_km)} km）精确能耗覆盖率${hasPreLedger ? "（不含建账前补录里程）" : ""}</p></div>
+            <p class="tiny muted">建账以来 ${km(health.ledger_km)} km 覆盖率${hasPreLedger ? "（不含建账前补录）" : ""}</p></div>
           ${health.issues.length ? html`<div class="issues">${renderIssue(health.issues[0])}${health.issues.length > 1 ? html`<details class="audit-fold"><summary>其他 ${health.issues.length - 1} 项</summary>${health.issues.slice(1).map(renderIssue)}</details>` : ""}</div>`
             : html`<div class="row ok-c small" style="margin-top:10px">${raw(icon("check", 18))}数据很完整</div>`}
         </div>
 
         <div class="section-title"><span>补录汇总</span>${editable ? html`<button class="link-btn" id="s-add">${raw(icon("plus", 14))} 添加</button>` : ""}</div>
         ${summaries.length ? html`<div class="card flush list">${summaries.map((s) => html`<button class="list-item" data-sum="${s.id}"><span class="ico sm">${raw(icon("history", 16))}</span>
-          <span class="grow">${s.start_date} 至 ${s.end_date} <span class="badge">${s.mode === "total" ? "填账单总数" : "只填漏记部分"}</span>
+          <span class="grow">${s.start_date} 至 ${s.end_date} <span class="badge">${s.mode === "total" ? "整张账单" : "仅漏记部分"}</span>
             <div class="tiny muted">${[s.fuel_liters != null && num(s.fuel_liters) + "L", s.fuel_cents != null && "加油 " + money(s.fuel_cents), s.elec_kwh != null && num(s.elec_kwh) + "kWh", s.elec_cents != null && "充电 " + money(s.elec_cents)].filter(Boolean).join(" · ")}
             ${s.diff?.warnings?.length ? html` · <span class="warn-c">${s.diff.warnings.some(w => w.endsWith("_overlap")) ? "账期冲突，未重复计入" : "总量小于已结清量"}</span>` : ""}</div></span>${raw(icon("right", 16))}</button>`)}</div>`
           : html`<div class="card"><p class="small muted">没有逐笔记录？可按账期补录。</p></div>`}
@@ -669,7 +669,7 @@ function inviteSheet(v) {
         <div data-pane="code" class="stack">
           <div class="field"><label>有效期</label><div class="segmented" id="inv-days"><button data-v="1">1 天</button><button data-v="7" class="on">7 天</button><button data-v="30">30 天</button><button data-v="">长期</button></div></div>
           <div class="field"><label>可用次数</label><div class="segmented" id="inv-uses"><button data-v="1" class="on">1 次</button><button data-v="5">5 次</button><button data-v="">不限</button></div></div>
-          <p class="tiny muted hidden" id="inv-long">长期有效的邀请码在你作废前一直可用，不限次数的可以发给多位家人共用；不需要了就在成员列表里作废。</p>
+          <p class="tiny muted hidden" id="inv-long">长期或不限次邀请码在作废前一直有效，用完可在成员列表作废。</p>
           ${switchRow("signup", "允许对方用链接自己注册账号", false, "需要管理员在后台打开「允许邀请注册」")}
         </div>
         <div data-pane="user" class="hidden"><div class="field"><label>对方的用户名</label><input class="input" name="username" placeholder="账号由管理员创建"></div></div>
@@ -816,7 +816,7 @@ function editVehicle(v) {
 
         </div>
         <details class="more"><summary>${raw(icon("down", 16))}提车信息（可选）</summary><div class="stack">
-          <p class="tiny muted">提车日期和提车里程都填了，才能算「提车至今」。中途开始记、记不清可以一直不填；以后想起来了也可以在这里补。</p>
+          <p class="tiny muted">填提车日期和里程可算「提车至今」，可留空或日后补填。</p>
           <div class="grid-2"><div class="field"><label>提车日期</label><input class="input" type="date" name="delivery_date" value="${v.delivery_date || ""}" max="${todayISO()}"></div>
             <div class="field"><label>提车里程</label><div class="input-wrap"><input class="input num" name="delivery_odo" inputmode="numeric" value="${v.delivery_date && v.initial_odometer_km != null ? v.initial_odometer_km : ""}" placeholder="新车一般 0–50"><span class="unit">km</span></div></div></div>
         </div></details>

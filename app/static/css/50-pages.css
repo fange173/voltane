@@ -157,8 +157,32 @@
   .rec-row .rec-right { max-width:42%; overflow-wrap:anywhere; }
   .rec-row .grow { min-width:0; }
 }
-.stats-jumps { display:flex; gap:6px; flex-wrap:wrap; margin:0 0 12px; }
-.stats-jumps button { color:var(--brand-strong); }
+.stats-jumps {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 14px;
+}
+.stats-jumps .jump-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-2);
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.stats-jumps .jump-chip:hover,
+.stats-jumps .jump-chip:active {
+  color: var(--brand-strong);
+  border-color: var(--brand-soft);
+  background: var(--brand-soft);
+}
 .chart-svg:focus-visible { outline:2px solid var(--brand); outline-offset:2px; }
 
 .end-mark {
@@ -231,7 +255,7 @@
 
 /* ---------- 图表 ---------- */
 .tabs-seg {
-  max-width: 460px;
+  max-width: none;
 }
 .stats-toolbar {
   display: flex;
@@ -249,6 +273,7 @@
   flex: 1;
   width: auto;
   min-width: 140px;
+  max-width: none;
 }
 #stats-subbar:empty {
   display: none;
@@ -469,7 +494,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
   gap: 10px 16px;
-  margin: 12px 0;
+  margin: 12px 0 0;
 }
 
 /* ---------- 日历 ---------- */
@@ -619,7 +644,7 @@
   flex-direction: column;
 }
 .year-big b {
-  font-size: 24px;
+  font-size: clamp(19px, 5.6vw, 24px);
 }
 .year-big span {
   opacity: 0.85;
@@ -978,6 +1003,32 @@ label.btn input[hidden] {
 .rec-filterbar select { color:var(--fg-2); font:inherit; font-size:13px; max-width:8em; }
 #rec-clear[hidden], #rec-local[hidden] { display:none; }
 #rec-clear { align-self:flex-start; }
+#rec-local { margin-bottom:10px; }
+#rem-scope { flex:1; min-width:150px; max-width:220px; }
+.list-fold > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.list-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.list-fold > summary > svg:last-child {
+  color: var(--fg-faint);
+  transition: transform 0.18s var(--ease);
+}
+.list-fold[open] > summary > svg:last-child {
+  transform: rotate(180deg);
+}
+.list-fold-body {
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.list-fold-body p {
+  margin: 0;
+}
 #charge-calibration,#c-fuel,#c-elec,#seg-list { scroll-margin-top:calc(var(--top-h) + var(--safe-t) + 10px); }
 @media (any-pointer:coarse) {
   .rec-filterbar .chip, .rec-form .chip, .sheet-x, .rec-form .link-btn, .audit-fold > summary { min-height:44px; }

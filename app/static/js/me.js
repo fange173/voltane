@@ -34,7 +34,7 @@ export function mePage() {
       <a class="list-item" data-link href="/vehicles/new"><span class="ico sm brand">${raw(icon("plus", 16))}</span><span class="grow">添加车辆</span>${raw(icon("right", 16))}</a>
       <a class="list-item" data-link href="/me/join"><span class="ico sm brand">${raw(icon("key", 16))}</span><span class="grow">用邀请码加入车辆</span>${raw(icon("right", 16))}</a>
       <a class="list-item" data-link href="/me/places"><span class="ico sm">${raw(icon("pin", 16))}</span><span class="grow">常用地点与电价</span>${raw(icon("right", 16))}</a>
-      <button class="list-item" id="me-outbox"><span class="grow">本机待同步记录</span></button>
+      <button class="list-item" id="me-outbox"><span class="ico sm">${raw(icon("clock", 16))}</span><span class="grow">本机待同步记录</span>${raw(icon("right", 16))}</button>
       <a class="list-item" data-link href="/me/data"><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">导入导出 · 回收站</span>${raw(icon("right", 16))}</a>
     </div>
 
@@ -45,7 +45,11 @@ export function mePage() {
       <button class="list-item" id="me-logout"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出登录</span></button>
       <button class="list-item" id="me-logout-all"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出所有设备</span></button>
     </div>
-    <details class="card audit-fold" id="pwa-info"><summary>主屏与离线</summary><p class="small" data-pwa-ready role="status"></p><p class="tiny muted" data-pwa-install></p></details>`);
+    <div class="section-title"><span>应用</span></div>
+    <details class="card flush list-fold" id="pwa-info">
+      <summary class="list-item"><span class="ico sm">${raw(icon("info", 16))}</span><span class="grow">主屏与离线</span>${raw(icon("down", 16))}</summary>
+      <div class="list-fold-body"><p class="small" data-pwa-ready role="status"></p><p class="tiny muted" data-pwa-install></p></div>
+    </details>`);
   bindSegmented($("#theme-seg", el), (t) => {
     savePref("theme", t);
     applyTheme(t);

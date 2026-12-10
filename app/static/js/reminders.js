@@ -26,7 +26,7 @@ export async function remindersPage() {
   const el = view();
   const v = currentVehicle();
   el.innerHTML = String(html`<div class="row between toolbar">
-      ${state.vehicles.length > 1 ? html`<div class="segmented" id="rem-scope" style="width:220px"><button data-v="vehicle" class="${scope === "vehicle" ? "on" : ""}">当前车辆</button><button data-v="all" class="${scope === "all" ? "on" : ""}">全部</button></div>` : html`<span></span>`}
+      ${state.vehicles.length > 1 ? html`<div class="segmented" id="rem-scope"><button data-v="vehicle" class="${scope === "vehicle" ? "on" : ""}">当前车辆</button><button data-v="all" class="${scope === "all" ? "on" : ""}">全部</button></div>` : html`<span></span>`}
       <button class="btn btn-primary btn-sm" id="rem-add">${raw(icon("plus", 16))}添加提醒</button></div>
     <div id="rem-list">${skeleton(4, 64)}</div>`);
   const load = async () => {
@@ -141,7 +141,7 @@ function completeReminder(r) {
           ${byKm(r) ? html`<div class="field"><label>当时里程</label><div class="input-wrap"><input class="input num" name="o" inputmode="numeric" value="${r.current_odo != null ? Math.round(r.current_odo) : ""}"><span class="unit">km</span></div></div>` : ""}</div>
         ${r.vehicle_id ? html`<div class="field"><label>顺手记一笔${EXPENSE_LABEL[cat]}费用（可选）</label><div class="input-wrap"><input class="input num" name="c" inputmode="text" placeholder="0.00"><span class="unit">元</span></div></div>
           <div class="field"><label>商家（可选）</label><input class="input" name="vendor"></div>` : ""}
-        <p class="tiny muted">${r.interval_months || r.interval_km ? "会以这次完成的日期和里程为基准顺延到下一次" : "这是一次性提醒，完成后会停用"}</p>
+        <p class="tiny muted">${r.interval_months || r.interval_km ? "将按本次完成日期和里程顺延至下一次" : "这是一次性提醒，完成后会停用"}</p>
         <div class="form-error"></div></div>`);
       ctx.setFoot(`<button class="btn btn-primary grow" data-ok>${icon("check", 18)}完成</button>`);
       $("[data-ok]", ctx.foot).onclick = async (e) => {
@@ -209,7 +209,7 @@ function editReminder(r, tpl = null) {
           ${withKm ? html`<div class="field"><label>每隔多少公里</label><div class="input-wrap"><input class="input num" name="interval_km" inputmode="numeric" value="${base.interval_km ?? ""}" placeholder="可不填"><span class="unit">km</span></div></div>` : ""}</div>
         <div class="grid-2"><div class="field"><label>提前几天提醒</label><div class="input-wrap"><input class="input num" name="lead_days" inputmode="numeric" value="${base.lead_days}"><span class="unit">天</span></div></div>
           ${withKm ? html`<div class="field"><label>提前多少公里</label><div class="input-wrap"><input class="input num" name="lead_km" inputmode="numeric" value="${base.lead_km}"><span class="unit">km</span></div></div>` : ""}</div>
-        <p class="tiny muted">${withKm ? "日期和里程都填时，哪个先到算哪个；按里程的提醒会用最近的日均里程估算到期日。" : ""}周期是常见值，请按实际情况修改。</p>
+        <p class="tiny muted">${withKm ? "日期与里程均填写时以先到为准。" : ""}周期可按保养手册调整。</p>
         ${isNew && v ? switchRow("personal", "只提醒我自己（不属于这辆车）", base.personal, "如驾驶证换证") : ""}
         ${!isNew ? switchRow("is_active", "启用", base.is_active) : ""}
         <div class="field"><label>备注</label><input class="input" name="note" value="${base.note || ""}" maxlength="200"></div>

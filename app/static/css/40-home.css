@@ -237,7 +237,7 @@
 }
 .range-seg {
   width: 100%;
-  max-width: 380px;
+  max-width: none;
 }
 .empty-month-bar {
   display: flex;

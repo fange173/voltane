@@ -124,7 +124,7 @@ function renderEnergyTab(body, v, rk, d) {
       ${v.has_elec ? energyKpi("综合电耗", tot.elec?.overall, "kWh", "elec", "含静置", HELP.overall) : ""}
       ${v.has_elec ? idleKpi(tot.elec?.idle) : ""}
     </div>
-    <nav class="stats-jumps" aria-label="能耗章节"><button type="button" class="btn btn-sm" data-jump="${v.has_fuel ? 'c-fuel' : 'c-elec'}">看趋势</button><button type="button" class="btn btn-sm" data-jump="seg-list">查分段</button>${d.charging ? html`<button type="button" class="btn btn-sm" data-jump="charge-calibration">充电校准</button>` : ""}</nav>
+    <nav class="stats-jumps" aria-label="能耗章节"><button type="button" class="jump-chip" data-jump="${v.has_fuel ? 'c-fuel' : 'c-elec'}">看趋势</button><button type="button" class="jump-chip" data-jump="seg-list">查分段</button>${d.charging ? html`<button type="button" class="jump-chip" data-jump="charge-calibration">充电校准</button>` : ""}</nav>
     ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势${helpTip("空心点表示估算段", "油耗趋势说明")}</span><span class="card-sub">${fuelT.length} 段 · L/100km</span></div>
       <div id="c-fuel" class="${fuelT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
     ${v.has_elec ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电耗趋势${helpTip("仅统计行驶段，不含静置耗电", "电耗趋势说明")}</span><span class="card-sub">${elecT.length} 段 · kWh/100km</span></div>
@@ -232,15 +232,14 @@ function chargingBlock(c) {
       <div class="donut-row" style="flex:1"><div id="c-ctype"></div><div class="legend">${c.types.map((t, i) => html`<div class="lg-row"><i class="lg-dot ${["elec", "brand", "fuel", "expense", "snapshot"][i % 5]}"></i><span class="grow">${CHARGE_LABEL[t.type]}</span><span class="num">${num(t.kwh, 0)}</span><span class="muted tiny">${t.avg_price != null ? "¥" + fixed(t.avg_price, 2) + "/度" : ""}</span></div>`)}</div></div></div>
     <div class="card"><div class="card-head"><span class="card-title">开始充电时的电量</span><span class="card-sub">次数分布 (%)</span></div><div id="c-soc" style="width:100%;min-height:156px"></div></div>
   </div>
-  <div class="card k-card" id="charge-calibration"><div class="row between wrap"><span class="card-title">${raw(icon("battery", 18))}桩侧充电量与电池容量</span>${c.k_source === "default" ? html`<span class="badge">按电池容量估算</span>` : c.k_source === "none" ? html`<span class="badge warn">未校准</span>` : html`<span class="badge ok">已按 ${c.sample_count ?? c.samples?.length ?? 0} 次充电校准</span>`}</div>
+  <div class="card k-card" id="charge-calibration"><div class="row between wrap"><span class="card-title">${raw(icon("battery", 18))}充电校准与容量${helpTip("每 1% 桩侧用电（系数 k）含充电损耗；满充预计用电 = k × 100；电池容量按 90% 效率估算，非实测容量。", "充电校准说明")}</span>${c.k_source === "default" ? html`<span class="badge">按电池容量估算</span>` : c.k_source === "none" ? html`<span class="badge warn">未校准</span>` : html`<span class="badge ok">已按 ${c.sample_count ?? c.samples?.length ?? 0} 次充电校准</span>`}</div>
     <div class="calib-grid">
-      ${calibMetric("每升 1% 电量 · 桩侧", c.k, "kWh/%", 3)}
-      ${c.k_ac != null ? calibMetric("慢充 · 桩侧", c.k_ac, "kWh/%", 3) : ""}
-      ${c.k_dc != null ? calibMetric("快充 · 桩侧", c.k_dc, "kWh/%", 3) : ""}
-      ${c.k != null ? calibMetric("从 0% 充到 100% 预计用电（桩侧）", c.k * 100, "kWh", 1) : ""}
-      ${c.capacity_est != null ? calibMetric("电池侧可用容量估算", c.capacity_est, "kWh", 1) : ""}
-    </div>
-    <p class="tiny muted">桩侧换算系数 k 表示电量每升 1 个百分点所需的充电桩度数。桩侧满充约需 k × 100，含充电损耗；电池侧容量按 90% 充电效率估算，不是实测容量。</p></div>`;
+      ${calibMetric("每 1% 桩侧用电", c.k, "kWh/%", 3)}
+      ${c.k_ac != null ? calibMetric("慢充", c.k_ac, "kWh/%", 3) : ""}
+      ${c.k_dc != null ? calibMetric("快充", c.k_dc, "kWh/%", 3) : ""}
+      ${c.k != null ? calibMetric("满充预计用电（桩侧）", c.k * 100, "kWh", 1) : ""}
+      ${c.capacity_est != null ? calibMetric("可用电池容量（估算）", c.capacity_est, "kWh", 1) : ""}
+    </div></div>`;
 }
 
 function segList(v, d) {
@@ -560,8 +559,8 @@ export async function yearPage({ params }) {
     <div class="kpi-grid" style="margin-top:14px">
       <div data-year-fuel ${v.has_fuel ? "" : "hidden"}></div>
       <div data-year-elec ${v.has_elec ? "" : "hidden"}></div>
-      ${v.has_fuel && r.fuel?.drive ? html`<div class="kpi card"><div class="kpi-label">平均油耗</div><div class="kpi-value num">${r.fuel?.drive ? num(r.fuel.drive.per100) : "–"}<small>L/100km</small></div></div>` : ""}
-      ${v.has_elec && r.elec?.drive ? html`<div class="kpi card"><div class="kpi-label">平均电耗</div><div class="kpi-value num">${r.elec?.drive ? num(r.elec.drive.per100) : "–"}<small>kWh/100km</small></div></div>` : ""}
+      ${v.has_fuel && r.fuel?.drive ? html`<div class="kpi card"><div class="kpi-label">${raw(icon("fuel", 16))}平均油耗</div><div class="kpi-value num">${r.fuel?.drive ? num(r.fuel.drive.per100) : "–"}<small>L/100km</small></div></div>` : ""}
+      ${v.has_elec && r.elec?.drive ? html`<div class="kpi card"><div class="kpi-label">${raw(icon("bolt", 16))}平均电耗</div><div class="kpi-value num">${r.elec?.drive ? num(r.elec.drive.per100) : "–"}<small>kWh/100km</small></div></div>` : ""}
     </div>
     <div class="grid-2 resp-2">
       <div class="card"><div class="card-head"><span class="card-title">每月里程</span><span class="card-sub">km</span></div><div id="y-km" class="chart-box"></div></div>
