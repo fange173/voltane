@@ -9,16 +9,19 @@ const busy = new Set();
 const valid = (it) => ["/api/records", "/api/expenses"].includes(it?.url) &&
   typeof it.body?.client_id === "string" && it.body.client_id && it.body.vehicle_id === it.vehicle_id;
 
-export function pending(uid = state.user?.id) {
+export function pending(uid = state.user?.id, unreadable = []) {
   if (!uid) return [];
   const items = [];
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
     if (!key?.startsWith(prefix(uid))) continue;
+    const raw = localStorage.getItem(key);
+    if (raw == null) continue;
     try {
-      const it = JSON.parse(localStorage.getItem(key));
+      const it = JSON.parse(raw);
       if (valid(it) && key === keyOf(uid, it.body.client_id)) items.push(it);
-    } catch { /* 单项损坏不阻塞其余记录，保留原始数据。 */ }
+      else unreadable.push({ key, raw });
+    } catch { unreadable.push({ key, raw }); }
   }
   return items.sort((a, b) => String(a.queued_at).localeCompare(String(b.queued_at)));
 }

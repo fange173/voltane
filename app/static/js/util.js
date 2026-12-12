@@ -118,7 +118,14 @@ export function money(cents, { sign = false, digits } = {}) {
 export function yuanToCents(s) {
   if (s === "" || s == null) return null;
   const v = evalAmount(s);
-  return v == null ? null : Math.round(v * 100);
+  return v == null ? null : roundCents(v);
+}
+
+export function roundCents(value) {
+  const scaled = Math.abs(value) * 100;
+  const whole = Math.floor(scaled);
+  const fraction = scaled - whole;
+  return Math.sign(value) * (whole + Number(fraction >= 0.5 - Math.min(1e-6, Number.EPSILON * scaled)));
 }
 /** 金额输入支持简单算式，例如「200+15」。 */
 export function evalAmount(s) {

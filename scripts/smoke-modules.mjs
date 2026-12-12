@@ -256,4 +256,24 @@ await homePage();
 finishOlder(responseFor("30d"));
 await older;
 assert.match(nodes.get("#view").innerHTML, /25<small>kWh/);
-console.log(`SMOKE OK: ${files.length} 个前端模块链接成功，首页缺项、能耗分支、静置与桩侧换算样例通过`);
+assert.equal(util.yuanToCents("20.15/2"), 1008);
+assert.equal(util.yuanToCents("1.005"), 101);
+assert.equal(util.yuanToCents("1.0049"), 100);
+{
+  const { yearPage } = await import(join(dir, "stats.js"));
+  state.vehicles = [{ id: 1 }, { id: 2 }];
+  const replies = [];
+  globalThis.fetch = url => new Promise(resolve => replies.push(() => resolve({
+    ok: true, text: async () => JSON.stringify({ months: [], years: [url.includes("id=1") ? 2024 : 2025], has_activity: false })
+  })));
+  state.vid = 1;
+  const first = yearPage({ params: { year: 2026 } });
+  state.vid = 2;
+  const second = yearPage({ params: { year: 2026 } });
+  replies[1]();
+  await second;
+  replies[0]();
+  await first;
+  assert.match(nodes.get("#view").innerHTML, /year\/2025/);
+}
+console.log(`SMOKE OK: ${files.length} 个模块，首页、能耗、金额与年报切车检查通过`);

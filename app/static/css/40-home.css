@@ -510,3 +510,37 @@
 }
 .audit-fold p { margin:.32rem 0; }
 .kpi:not(:has(button)):active { transform:none; }
+
+.latest-electric small {
+  display: block;
+  color: var(--fg-muted);
+  margin-top: 3px;
+  font-size: .76rem;
+}
+.period-ledger { padding: 0; }
+.period-ledger .kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0; }
+.period-ledger .kpi {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 12px 16px;
+  gap: 3px;
+}
+.period-ledger .kpi-grid > :nth-child(even) { border-inline-start: 1px solid var(--line); }
+.period-ledger .kpi-grid > .kpi:nth-child(n+3) { border-top: 1px solid var(--line); }
+.period-ledger .kpi:last-child:nth-child(3) { grid-column: 1/-1; }
+.period-ledger > .kpi-grid > .kpi:first-child .kpi-label { min-height: 28px; }
+#home-cost-card { min-width: 0; }
+#home-cost-card .kpi-value { color: var(--brand); }
+.period-ledger .kpi:is(.fuel,.elec) .kpi-value { font-size: 19px; }
+.period-ledger .kpi-foot:empty { display: none; }
+.cost-breakdown { border-top: 1px solid var(--line); }
+.period-ledger .cost-breakdown > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  min-height: 44px;
+  color: var(--fg-muted);
+}

@@ -26,6 +26,7 @@ import {
   durationText,
   esc,
   evalAmount,
+  roundCents,
   fixed,
   fmtDate,
   html,
@@ -295,6 +296,7 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
       ${kind === "fuel" ? numField("extra_fee", "其他费用（洗车等）", "元", { mode: "text", hint: "计入花费，不计入油价" }) : ""}
       ${kind !== "snapshot" ? html`<label class="switch"><span class="switch-text"><span>这之前有漏记的${kind === "fuel" ? "加油" : "充电"}</span><small>勾选后跳过上一段能耗计算，避免拉高平均值</small></span><input type="checkbox" name="missed_before"><span class="track"></span></label>` : ""}
     </div></details>
+    <p class="small muted charge-bill" data-paid-preview hidden></p>
     <div class="field"><label>备注</label>
       <div class="chips hidden" data-notes></div>
       <textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
@@ -983,7 +985,7 @@ function recompute(form, v, st) {
     const kwh = val(form, "charge_kwh");
     const ref = tariff && kwh ? tariffAmount(tariff, kwh, form.occurred_at.value, val(form, "charge_minutes")) : null;
     note.classList.toggle("hidden", ref == null);
-    if (ref != null) note.textContent = `按「${tariff.name}」的峰谷电价约 ${money(Math.round(ref * 100))}`;
+    if (ref != null) note.textContent = `按「${tariff.name}」的峰谷电价约 ${money(roundCents(ref))}`;
     // 电费 + 服务费
     const ef = val(form, "energy_fee");
     const sf = val(form, "service_fee");
@@ -996,6 +998,20 @@ function recompute(form, v, st) {
 
   // 4. 再用自动值补齐三填二
   ttt(false);
+
+  const preview = $("[data-paid-preview]", form);
+  if (preview) {
+    const paid = val(form, "amount"), extra = val(form, "extra_fee");
+    const energy = val(form, "energy_fee"), service = val(form, "service_fee");
+    const mismatch = paid != null && energy != null && service != null &&
+      roundCents(energy) + roundCents(service) !== roundCents(paid);
+    preview.hidden = !(extra > 0 || mismatch);
+    preview.textContent = [
+      extra > 0 ? (paid == null ? "实付未填，附加费 " + money(roundCents(extra)) :
+        "含附加费共 " + money(roundCents(paid) + roundCents(extra), { digits: 2 })) : "",
+      mismatch ? "电费与服务费之和不同于实付，以实付为准" : ""
+    ].filter(Boolean).join(" · ");
+  }
 
   // 5. 实付、优惠、里程增量、显示值
   updateOdoDelta(form, st);
@@ -1166,7 +1182,7 @@ function collect(form, v, st, { startOnly = false, finish = false } = {}) {
   if (odo != null && trip && prevOdo != null) odo = prevOdo + odo;
   const cents = (n) => {
     const x = val(form, n);
-    return x == null ? null : Math.round(x * 100);
+    return x == null ? null : roundCents(x);
   };
   const est = new Set(st.est);
   const amount = cents("amount");
@@ -1529,7 +1545,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
     const entered = category === "insurance" ? $$("[data-ins]", form).map(i => i.value.trim()).filter(s => s !== "") : [];
     const values = entered.map(toNum);
     const complete = values.length > 0 && values.every(v => v != null && v >= 0);
-    form.amount.value = complete ? (values.reduce((a, n) => a + Math.round(n * 100), 0) / 100).toFixed(2) : "";
+    form.amount.value = complete ? (values.reduce((a, n) => a + roundCents(n), 0) / 100).toFixed(2) : "";
     form.amount.classList.toggle("auto", complete);
   };
   const syncCat = () => {
@@ -1607,12 +1623,12 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
       title: form.title.value.trim(),
       occurred_at: form.occurred_at.value || localISO(),
       odometer_km: toNum(form.odometer_km.value),
-      amount_cents: Math.round(amt * 100),
+      amount_cents: roundCents(amt),
       vendor: form.vendor.value.trim(),
       note: form.note.value.trim(),
       period_start: category === "insurance" ? form.period_start.value || null : null,
       period_end: category === "insurance" ? form.period_end.value || null : null,
-      sub_items: category === "insurance" ? $$("[data-ins]", form).filter((i) => i.value.trim() !== "").map((i) => ({ name: i.dataset.ins, cents: Math.round(toNum(i.value) * 100) })) : [],
+      sub_items: category === "insurance" ? $$("[data-ins]", form).filter((i) => i.value.trim() !== "").map((i) => ({ name: i.dataset.ins, cents: roundCents(toNum(i.value)) })) : [],
     };
     if (record) body.version = record.version;
     else body.client_id = (st.clientId ??= uuid());

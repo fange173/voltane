@@ -237,14 +237,15 @@ export async function recordsPage({ query: routeQuery, started = performance.now
   function draw() {
     if (!live() || !items) return;
     let entries = [], localUnreadable = false;
-    try { entries = pending(owner); } catch { localUnreadable = true; }
+    const bad = [];
+    try { entries = pending(owner, bad); localUnreadable = bad.length > 0; } catch { localUnreadable = true; }
     localButton.hidden = !entries.length && !localUnreadable;
-    localButton.textContent = localUnreadable ? "核对本机队列" : `本机待处理 ${entries.length} 笔`;
+    localButton.textContent = localUnreadable ? "核对本机队列" : `本机全部待处理 ${entries.length} 笔`;
     const local = localTimelineRows(entries, v.id, filter, query).sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
     pendingCount = local.length;
     list.replaceChildren();
     groups.clear();
-    if (localUnreadable) list.insertAdjacentHTML("afterbegin", '<p class="callout warn">无法读取本机待同步记录，下方只显示服务器结果。请勿清除网站数据。</p>');
+    if (localUnreadable) list.insertAdjacentHTML("afterbegin", '<p class="callout warn">本机有记录无法读取，请核对队列并备份。</p>');
     if (!items.length && !local.length) list.insertAdjacentHTML("beforeend", String(emptyState({
       ico: "list", title: remoteError ? "服务器记录暂不可用" : estimatedOnly && !query ? "没有里程估算的记录" : filter || query ? "没有符合条件的记录" : "还没有记录",
       text: remoteError || filter || query || !canEdit(v) ? "" : "点「＋」记第一笔",
@@ -255,7 +256,21 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     addRows(items);
     drawPager();
   }
-  listen("data-changed", () => load(true));
+  listen("data-changed", async () => {
+    const anchor = Array.from(list.querySelectorAll(".rec-row[data-id]")).find(row =>
+      row.dataset.id && row.getBoundingClientRect().bottom > 80);
+    const top = anchor?.getBoundingClientRect().top;
+    const pages = Math.min(3, Math.ceil((items?.length || 0) / 60));
+    let expected = request + 1;
+    await load(true);
+    for (let page = 1; anchor && live() && request === expected; page++) {
+      const row = list.querySelector(`.rec-row[data-type="${anchor.dataset.type}"][data-id="${anchor.dataset.id}"]`);
+      if (row) { window.scrollBy(0, row.getBoundingClientRect().top - top); break; }
+      if (!next || remoteError || page >= pages) break;
+      expected++;
+      await load();
+    }
+  });
   listen("outbox-changed", draw);
   listen("vehicle-changed", () => recordsPage({ query: routeQuery }));
   await load(true);
@@ -364,6 +379,7 @@ export async function openDetail(type, id, { focusSegment = null } = {}) {
 export function detailHtml(d, v, focusSegment = null) {
   const cents = d.amount_cents;
   const kv = [];
+  const balance = [];
   const add = (k, val) => val != null && val !== "" && kv.push([k, val]);
   add("时间", fmtDate(d.occurred_at, { time: true, year: true, week: true }));
   if (d.odometer_km != null) add("里程", (d.odometer_estimated ? "估算 " : "") + km(d.odometer_km) + " km");
@@ -392,8 +408,8 @@ export function detailHtml(d, v, focusSegment = null) {
       add("充电量", d.charge_kwh != null ? num(d.charge_kwh) + " kWh" + (d.estimated_fields?.includes("charge_kwh") ? "（推算）" : "") : null);
       if (d.charge_balance) {
         const b = d.charge_balance;
-        add("SOC 折算", `${num(b.soc_kwh)} kWh（当时 k=${fixed(b.k, 4)} kWh/%${b.inferred_soc ? "，含推算读数" : ""}）`);
-        if (b.difference != null) add("桩表 − SOC 折算", `${num(b.difference)} kWh（对账差额，不等同于充电损耗）`);
+        balance.push(["SOC 折算", `${num(b.soc_kwh)} kWh（当时 k=${fixed(b.k, 4)} kWh/%${b.inferred_soc ? "，含推算读数" : ""}）`]);
+        if (b.difference != null) balance.push(["桩表 − SOC 折算", `${num(b.difference)} kWh（对账差额，不等同于充电损耗）`]);
       }
       add("单价", d.charge_unit_price != null ? fixed(d.charge_unit_price, 3) + " 元/度" : null);
       add("时长", d.charge_minutes != null ? Math.floor(d.charge_minutes / 60) + "小时" + (d.charge_minutes % 60) + "分" : null);
@@ -416,7 +432,10 @@ export function detailHtml(d, v, focusSegment = null) {
     s.start_id === focusSegment.start_id && s.end_id === focusSegment.end_id && s.energy === focusSegment.energy);
   const segments = focusSegment ? (selected ? [selected] : []) : dedupeSegments(rawSegs);
   // 先给票据事实（时间、数量、单价、金额），再给由它推出的分段能耗；进段看算式是第二层。
-  const receipt = html`<div class="card" style="margin-top:12px">${kv.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`)}</div>`;
+  const rows = items => items.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`);
+  const receipt = html`<div class="card" style="margin-top:12px">${rows(kv)}
+    ${balance.length ? html`<details class="audit-fold"><summary>电量对账</summary>${rows(balance)}</details>` : ""}
+  </div>`;
   return html`
     <div class="detail-hero">${itemIcon(d)}<div class="grow"><div class="detail-title">${itemTitle(d)}</div>
       <div class="tiny muted row">${who}</div></div>

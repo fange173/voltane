@@ -154,3 +154,14 @@ test('在线和发件箱核对同一回执；不确定创建保留原编号，�
   } finally { globalThis.fetch = original.fetch; globalThis.localStorage = original.storage;
     state.user = original.user; state.offlineOnly = original.offline; }
 });
+
+test("损坏的本机记录仍可备份且不进入重放队列", async () => {
+  const { pending } = await import("../app/static/js/outbox.js");
+  const old = globalThis.localStorage;
+  try {
+    globalThis.localStorage = {length:2,key:i=>"vt:outbox:"+(17+i)+":draft",getItem:()=>"{bad"};
+    const bad = [];
+    assert.deepEqual(pending(17, bad), []);
+    assert.deepEqual(bad, [{key:"vt:outbox:17:draft",raw:"{bad"}]);
+  } finally { globalThis.localStorage = old; }
+});

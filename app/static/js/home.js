@@ -152,7 +152,7 @@ function render(el, v, d, reload) {
   const prevMileage = prev?.mileage_known === false ? null : prev?.mileage;
   const editable = canEdit(v);
   const pending = pendingCard(d.pending, editable);
-  const reminders = remindersCard(d.reminders);
+  const reminders = remindersCard(d.reminders?.filter(r => r.status === "soon" || r.status === "overdue"));
   const history = historyCard(v, d.history);
   el.innerHTML = String(html`
     ${d.in_progress.map((r) => chargingCard(r, editable))}
@@ -166,14 +166,15 @@ function render(el, v, d, reload) {
             <span class="small muted">本月暂无记录</span>
             ${hasHistoryRecords ? html`<button type="button" class="link-btn" data-switch-range="30d">查看近 30 天 ›</button>` : ""}
           </div>`
-          : html`<div class="kpi-grid">
+          : html`<div class="card period-ledger"><div class="kpi-grid">
             ${kpi("里程", mileage == null ? "—" : km(mileage), mileage == null ? "" : "km", changeTag(mileage, prevMileage, { neutral: true, min: MIN_KM }), "road", mileage == null ? "里程数据不足" : "")}
             <div id="home-cost-card">${costCard(p, prev)}</div>
             ${v.has_fuel ? quantityCard(p, "fuel") : ""}
             ${v.has_elec ? quantityCard(p, "elec") : ""}
-            ${perKmCard(p, prev, true)}
-            ${perKmCard(p, prev, false)}
-          </div>`}
+          </div>
+          <details class="audit-fold cost-breakdown"><summary>每公里成本</summary>
+            <div class="kpi-grid">${perKmCard(p, prev, true)}${perKmCard(p, prev, false)}</div>
+          </details></div>`}
         </section>
         ${pending}${reminders}
         <div class="section-title"><span>最近记录</span><a data-link href="/records" class="link-btn">全部</a></div>
@@ -233,7 +234,7 @@ function quantityCard(p, energy) {
   const foot = [`${count} 次`];
   if (missing) foot.push(`${known ? "含 " : ""}${missing} 笔未填`);
   if (fuel && count && !p.energy_cost_missing) foot.push(money(p.fuel_cents));
-  if (!fuel && p.home_share != null && !missing) foot.push(`家充 ${num(p.home_share * 100, 0)}%`);
+  if (!fuel && p.home_share > 0 && !missing) foot.push(`家充 ${num(p.home_share * 100, 0)}%`);
   return kpi(fuel ? "加油" : "充电", known ? num(amount, 2) : missing ? "未填" : "—", known ? (fuel ? "L" : "kWh") : "", "",
     fuel ? "fuel" : "bolt", foot.join(" · "), energy);
 }
@@ -421,7 +422,7 @@ export function heroCard(v, d) {
     <div class="row between"><span class="card-title">${title}</span>${paired ? qTag(c.quality,null,true) : ""}</div>
     ${body}
     ${foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
-    ${independent ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km · 截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</span>${microSpark("elec", 76, 26)}</div>` : ""}
+    ${independent ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km <small>截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</small></span>${microSpark("elec", 76, 26)}</div>` : ""}
     ${tipText || L.ledger_fuel_range || t ? html`<div class="card-fold-bar">
       <details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
       ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}

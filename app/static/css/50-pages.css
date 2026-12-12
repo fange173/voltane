@@ -615,42 +615,35 @@
 }
 
 /* 年度报告 */
-.year-hero {
-  border-radius: var(--radius-lg);
-  padding: 24px 20px;
-  color: #fff;
-  background: linear-gradient(135deg, #f59e0b -10%, #4f46e5 50%, #10b981 120%);
-  box-shadow: var(--shadow-2);
-  position: relative;
-  overflow: hidden;
+.monthly-title { flex-wrap: wrap; gap: 2px 6px; }
+.monthly-title > span { white-space: nowrap; }
+@media (max-width: 350px) {
+  #stats-body .kpi, .year-hero + .kpi-grid .kpi { padding: 12px; }
+  #stats-body .kpi-value, .year-hero + .kpi-grid .kpi-value { font-size: 21px; }
 }
-.year-badge {
-  position: absolute;
-  right: -10px;
-  top: -18px;
-  font-size: 110px;
-  font-weight: 900;
-  opacity: 0.13;
-  letter-spacing: -0.04em;
-}
+.stat-summary .kpi-label { min-height: 28px; }
+.stat-summary .help-tip { margin: -8px -10px -8px auto; }
 .year-hero h2 {
-  font-size: 20px;
-  margin-bottom: 18px;
+  font-size: 16px;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
 }
 .year-big {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
+  grid-template-columns: 1fr 1.3fr 1fr;
+  gap: 8px;
+  overflow-wrap: anywhere;
 }
 .year-big div {
   display: flex;
   flex-direction: column;
 }
 .year-big b {
-  font-size: clamp(19px, 5.6vw, 24px);
+  font-size: clamp(17px, 5vw, 24px);
+  color: var(--brand-strong);
 }
 .year-big span {
-  opacity: 0.85;
+  color: var(--fg-muted);
   font-size: 12px;
 }
 .highlight {

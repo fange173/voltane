@@ -4,10 +4,10 @@ import { canEdit, offlineCanEdit, lastOffline, on, state } from "./state.js";
 import { confirmDialog, sheet, toast, toastError } from "./ui.js";
 import { $, html, money, store } from "./util.js";
 
-function exportEntries(uid, rows) {
+function exportEntries(uid, rows, unreadable) {
   const a = document.createElement("a");
   const blob = new Blob([JSON.stringify({ app: "voltane-local-outbox", version: 1, account: uid,
-    exported_at: new Date().toISOString(), items: rows }, null, 2)], { type: "application/json" });
+    exported_at: new Date().toISOString(), items: rows, unreadable }, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   a.href = url;
   a.download = "voltane-local-" + uid + "-" + new Date().toISOString().slice(0, 10) + ".json";
@@ -20,10 +20,12 @@ function mountEntries(el) {
   let rows = [];
   function draw() {
     if (!el.isConnected || state.user?.id !== uid) return;
-    try { rows = pending(uid); }
+    const bad = [];
+    try { rows = pending(uid, bad); }
     catch { el.textContent = "无法读取浏览器本地存储。请不要清除网站数据。"; return; }
     el.innerHTML = String(html`<div class="row between wrap"><strong>待同步 · ${rows.length}笔</strong>
-      ${rows.length ? html`<button class="btn btn-sm" data-act="export">导出本机副本</button>` : ""}</div>
+      ${rows.length || bad.length ? html`<button class="btn btn-sm" data-act="export">导出本机副本</button>` : ""}</div>
+      ${bad.length ? html`<p class="callout warn">有 ${bad.length} 笔无法读取，已保留原文。请导出副本，勿清除网站数据。</p>` : ""}
       ${rows.length ? rows.map((it, i) => {
         const v = state.vehicles.find(v => v.id === it.vehicle_id);
         const editable = state.offlineOnly ? offlineCanEdit(v?.id) : canEdit(v || null);
@@ -38,13 +40,17 @@ function mountEntries(el) {
             ${v && it.existing_id && !state.offlineOnly ? html`<button class="btn btn-sm" data-act="detail">核对已入账记录</button>` : ""}
             <button class="btn btn-sm btn-ghost" data-act="remove">移除本机副本</button>
           </div></article>`;
-      }) : html`<p class="callout">本账号没有待同步记录。</p>`}`);
+      }) : bad.length ? "" : html`<p class="callout">本账号没有待同步记录。</p>`}`);
   }
   el.onclick = async e => {
     const action = e.target.closest("button[data-act]");
     if (!action || state.user?.id !== uid) return;
     const op = action.dataset.act;
-    if (op === "export") return exportEntries(uid, pending(uid));
+    if (op === "export") {
+      const bad = [];
+      try { exportEntries(uid, pending(uid, bad), bad); } catch (err) { toastError(err); }
+      return;
+    }
     const item = rows[Number(action.closest("[data-row]")?.dataset.row)];
     if (!item) return;
     try {
