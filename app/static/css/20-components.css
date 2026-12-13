@@ -621,6 +621,7 @@ a.list-item:hover {
   max-width: 640px;
   max-height: calc(100dvh - 24px - var(--safe-t));
   background: var(--glass-sheet);
+  background: color-mix(in srgb, var(--surface-1) 75%, var(--glass-sheet));
   backdrop-filter: saturate(1.9) blur(24px);
   -webkit-backdrop-filter: saturate(1.9) blur(24px);
   border: 1px solid var(--glass-edge);

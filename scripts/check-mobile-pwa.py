@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 from time import monotonic, sleep
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -201,6 +202,13 @@ class Audit:
             assert geo["clear"]
             self.metrics["records"+str(width)]=geo
             if width==320:self.shot(p,"records-320")
+        # 在防抖结束前切换筛选，也要保留输入的搜索词。
+        p.locator("#rec-q").fill("家里车位")
+        with p.expect_request(lambda req: "/api/records?" in req.url and "kind=estimated_odometer" in req.url) as search:
+            p.locator("#rec-extra").select_option("estimated_odometer")
+        assert parse_qs(urlsplit(search.value.url).query)["q"] == ["家里车位"]
+        expect(p.locator("#rec-q")).to_have_value("家里车位")
+        p.locator("#rec-clear").click()
         p.locator("#rec-extra").select_option("anomaly")
         expect(p.locator("#rec-clear")).to_be_visible()
         assert p.locator("#rec-extra").input_value()=="anomaly"

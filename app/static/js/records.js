@@ -2,7 +2,7 @@
 import { icon } from "./icons.js";
 import { pending } from "./outbox.js";
 import { currentRoute, navigate } from "./router.js";
-import { listen, resetView, setNav, setTitle, view } from "./shell.js";
+import { listen, onLeave, resetView, setNav, setTitle, view } from "./shell.js";
 import {
   chargeLabel,
   EXPENSE_LABEL,
@@ -17,7 +17,7 @@ import {
   state,
 } from "./state.js";
 import { avatar, confirmDialog, emptyState, helpTip, qTag, sheet, skeleton, toast, toastError } from "./ui.js";
-import { $, $$, api, debounce, esc, fixed, fmtDate, html, km, money, num, raw, visibleTiming } from "./util.js";
+import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, visibleTiming } from "./util.js";
 
 import { bindRows as bindListRows, itemIcon, itemRow, itemTitle } from "./list-rows.js";
 export { itemIcon, itemRow, itemTitle };
@@ -88,11 +88,15 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     extra.classList.toggle("on", !!extra.value);
     clear.hidden = !(filter || query);
   }
+  const input = $("#rec-q", el);
+  let searchTimer;
+  onLeave(() => clearTimeout(searchTimer));
   function selectFilter(value) {
+    clearTimeout(searchTimer);
+    query = input.value.trim();
     savedFilter = value;
     savedQuery = query;
     if (estimatedOnly && value !== ESTIMATED_ODO) return navigate("/records", { replace:true });
-    if (!estimatedOnly && value === ESTIMATED_ODO) return navigate("/records?filter=" + ESTIMATED_ODO);
     filter = value;
     syncControls();
     load(true);
@@ -103,14 +107,21 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     if (b && b.dataset.v !== filter) selectFilter(b.dataset.v);
   };
   extra.onchange = () => selectFilter(extra.value);
-  clear.onclick = () => { $("#rec-q", el).value = query = savedQuery = ""; selectFilter(""); };
-  $("#rec-q").addEventListener("input", debounce((e) => {
-    if (!live()) return;
-    query = e.target.value.trim();
-    syncControls();
-    if (!estimatedOnly && list.isConnected) savedQuery = query;
-    load(true);
-  }, 300));
+  clear.onclick = () => { input.value = ""; selectFilter(""); };
+  function scheduleSearch(e) {
+    clearTimeout(searchTimer);
+    if (e.isComposing) return;
+    searchTimer = setTimeout(() => {
+      if (!live() || query === input.value.trim()) return;
+      query = input.value.trim();
+      syncControls();
+      if (!estimatedOnly) savedQuery = query;
+      load(true);
+    }, 300);
+  }
+  input.addEventListener("input", scheduleSearch);
+  input.addEventListener("compositionstart", () => clearTimeout(searchTimer));
+  input.addEventListener("compositionend", scheduleSearch);
   const list = $("#rec-list");
   bindRows(list);
   const owner = state.user?.id;
