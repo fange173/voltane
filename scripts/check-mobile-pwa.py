@@ -444,6 +444,12 @@ class Audit:
         chart=p.locator("svg[role=slider]").first
         chart.focus();chart.press("Home");chart.press("ArrowRight")
         assert chart.get_attribute("aria-valuenow") in ("1","2") and chart.get_attribute("aria-valuetext")
+        # 范围已切换但新请求尚未返回时，不显示上个范围的数值。
+        assert p.locator("#e-range").evaluate("""el => {
+          el.querySelector("button:not(.on)").click();
+          return !document.querySelector("#stats-body .kpi-value");
+        }""")
+        self.ready(p,".stats-jumps")
         self.go(p,"/stats/calendar",".month-report")
         sel=p.locator("button.cal-cell[aria-pressed=true]")
         expect(sel).to_have_count(1)

@@ -24,6 +24,8 @@ async function loadStats(body, url, renderFn) {
   const cached = entry?.data;
   const current = () => reqId === statsReqId && body.isConnected !== false && owner === state.user;
   if (cached) renderFn(cached);
+  else if (body.dataset.statsUrl !== url) body.innerHTML = String(skeleton(3, 180));
+  body.dataset.statsUrl = url;
   try {
     const d = await api(url, {headers: owner?.id ? {"X-Voltane-Account": String(owner.id)} : {}});
     if (current()) {
