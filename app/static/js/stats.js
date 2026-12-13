@@ -432,6 +432,23 @@ async function calendarTab(body, v) {
   });
 }
 
+// 沿用服务端日合计，只区分未填、零元和没有支出的记录。
+export function calendarAmount(day) {
+  let missing = 0, known = false;
+  for (const item of day.items) {
+    if (item.type === "expense") known = true;
+    else if (item.status === "done") {
+      if (item.extra_fee_cents != null) known = true;
+      if (item.kind !== "fuel" && item.kind !== "charge") continue;
+      if (item.amount_cents == null) missing++;
+      else known = true;
+    }
+  }
+  if (!known) return missing ? "金额未填" : "";
+  const amount = money(day.cents, { digits: 2 });
+  return missing ? `已知 ${amount}，${missing} 笔未填` : amount;
+}
+
 function renderCalendarTab(body, v, d) {
   const [y, m] = calMonth.split("-").map(Number);
   const first = new Date(y, m - 1, 1);
@@ -492,24 +509,24 @@ function renderCalendarTab(body, v, d) {
     const info = d.days[key];
     const box = $("#cal-day", body);
     box.innerHTML = String(info
-      ? html`<div class="section-title" style="margin-top:0"><span>${fmtDate(key, { week: true })}</span><span>${money(info.cents)}</span></div><div class="card flush list">${info.items.map((it) => itemRow(it, { showDate: false }))}</div>`
+      ? html`<div class="section-title" style="margin-top:0"><span>${fmtDate(key, { week: true })}</span><span>${calendarAmount(info)}</span></div><div class="card flush list">${info.items.map((it) => itemRow(it, { showDate: false }))}</div>`
       : html`<div class="card"><p class="muted small">${fmtDate(key, { week: true })} 没有记录</p></div>`);
     bindRows(box);
   };
   body.querySelector('a[href^="/stats/year/"]')?.addEventListener("click", () => {
     returnToDay = { vehicle: v.id, month: calMonth, y: window.scrollY };
   });
-  if (returnToDay) {
-    const saved = returnToDay;
-    returnToDay = null;
-    if (saved.vehicle === v.id && saved.month === calMonth) window.scrollTo(0, saved.y);
-  }
   body.querySelector(".cal-grid").addEventListener("click", (e) => {
     const c = e.target.closest("[data-day]");
     if (c) showDay(c.dataset.day);
   });
   const lastDay = Object.keys(d.days).sort().pop();
   showDay(sel || (calMonth === today.slice(0, 7) && d.days[today] ? today : lastDay || (calMonth === today.slice(0, 7) ? today : `${calMonth}-01`)));
+  if (returnToDay) {
+    const saved = returnToDay;
+    returnToDay = null;
+    if (saved.vehicle === v.id && saved.month === calMonth) window.scrollTo(0, saved.y);
+  }
 }
 
 function quantityText(value, unit, missing, label) {

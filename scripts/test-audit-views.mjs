@@ -156,3 +156,15 @@ test('nextReminder ranks overdue km-only before soon/ok and excludes inactive', 
 
   assert.equal(nextReminder([{ id: 7, status: 'inactive', days_left: -10 }]), undefined);
 });
+
+test("日历只将明确的零金额显示为免费，保留部分实付和附加费", async () => {
+  const { calendarAmount } = await import("../app/static/js/stats.js");
+  const row = { type:"record", kind:"charge", status:"done", amount_cents:null };
+  const total = (cents, ...items) => calendarAmount({ cents, items });
+  assert.equal(total(0, row), "金额未填");
+  assert.equal(total(0, { ...row, amount_cents:0 }), "¥0.00");
+  assert.equal(total(0, { ...row, status:"in_progress" }), "");
+  assert.equal(total(0, { ...row, kind:"snapshot" }), "");
+  assert.equal(total(500, { ...row, extra_fee_cents:500 }), "已知 ¥5.00，1 笔未填");
+  assert.equal(total(0, row, { type:"expense", amount_cents:0 }), "已知 ¥0.00，1 笔未填");
+});
