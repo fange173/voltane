@@ -537,6 +537,17 @@ class Audit:
             p.evaluate("() => window.scrollTo(0,document.documentElement.scrollHeight)")
             p.wait_for_function("() => scrollY+innerHeight>=document.documentElement.scrollHeight-2")
             assert last.bounding_box()["y"]+last.bounding_box()["height"]<=nav.bounding_box()["y"]+1
+            p.set_viewport_size({"width":320,"height":740})
+            p.locator("#rec-list .rec-row").first.tap()
+            hero=p.locator(".detail-hero")
+            expect(hero).to_be_visible()
+            assert hero.evaluate("""e=>{
+              const title=e.querySelector('.detail-title'), amount=e.querySelector('.detail-amount');
+              title.textContent='保养 · ServiceRecord202612130001';
+              amount.textContent='¥12,345.67';
+              return title.scrollWidth<=title.clientWidth+1 && e.scrollWidth<=e.clientWidth+1 &&
+                title.getBoundingClientRect().right<=amount.getBoundingClientRect().left;
+            }""")
             c.close()
 
     def retry(self):

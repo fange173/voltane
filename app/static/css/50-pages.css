@@ -208,11 +208,15 @@
   gap: 12px;
   padding: 4px 0 14px;
 }
+.detail-hero .grow {
+  overflow-wrap: anywhere;
+}
 .detail-title {
   font-size: 18px;
   font-weight: 700;
 }
 .detail-amount {
+  white-space: nowrap;
   font-size: 22px;
   font-weight: 700;
 }
