@@ -89,6 +89,10 @@ function bindFastNav(nav) {
     ind?.classList.remove("dragging");
     nav.style.removeProperty("--nav-x");
   };
+  const cancelGesture = () => {
+    clearPress();
+    endDrag();
+  };
   const slots = () => [...nav.children].filter(c => !c.hidden && !c.classList.contains("nav-ind"));
   const activate = (el) => {
     if (!el) return;
@@ -104,7 +108,7 @@ function bindFastNav(nav) {
     }
   };
   nav.addEventListener("touchstart", (e) => {
-    if (e.touches.length !== 1) return clearPress();
+    if (e.touches.length !== 1) return cancelGesture();
     const el = e.target.closest(".nav-item, #fab");
     if (!el) return;
     target = el;
@@ -114,7 +118,8 @@ function bindFastNav(nav) {
     el.classList.add("pressing");
   }, { passive: true });
   nav.addEventListener("touchmove", (e) => {
-    if (!target || !e.touches.length) return;
+    if (e.touches.length !== 1) return cancelGesture();
+    if (!target) return;
     const dx = e.touches[0].clientX - startX;
     const dy = e.touches[0].clientY - startY;
     if (!dragging && Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
@@ -133,16 +138,12 @@ function bindFastNav(nav) {
       nav.style.setProperty("--nav-x", `${relX.toFixed(1)}px`);
     }
   }, { passive: true });
-  nav.addEventListener("touchcancel", () => {
-    clearPress();
-    endDrag();
-  }, { passive: true });
+  nav.addEventListener("touchcancel", cancelGesture, { passive: true });
   nav.addEventListener("touchend", (e) => {
     const el = target;
     const wasDragging = dragging;
-    clearPress();
-    endDrag();
-    if (!e.changedTouches.length) return;
+    cancelGesture();
+    if (e.touches.length || !e.changedTouches.length) return;
     const t = e.changedTouches[0];
     if (wasDragging) {
       e.preventDefault();

@@ -480,6 +480,22 @@ class Audit:
         self.go(p,"/",".hero")
         expect(p.locator("#fab")).to_be_hidden()
         assert p.locator("#bottom-nav").evaluate("e=>getComputedStyle(e).gridTemplateColumns.split(' ').length")==4
+        # 横拖底栏时第二根手指落下，应取消拖动，不能切换页面。
+        p.locator("#bottom-nav").evaluate("""nav => {
+          const start = nav.querySelector('[data-nav=home]');
+          const send = (type, xs) => {
+            const event = new Event(type, {bubbles:true, cancelable:true});
+            event.touches = xs.map(clientX => ({clientX, clientY:600}));
+            event.changedTouches = [{clientX:nav.getBoundingClientRect().right - 22, clientY:600}];
+            start.dispatchEvent(event);
+          };
+          send("touchstart", [45]);
+          send("touchmove", [200]);
+          send("touchstart", [200, 300]);
+          send("touchend", [200]);
+          send("touchend", []);
+        }""")
+        expect(p.locator("#bottom-nav a[aria-current=page]")).to_have_attribute("data-nav","home")
         for route in ("records","stats","me"):
             p.locator("#bottom-nav a[data-nav="+route+"]").tap()
             expect(p.locator("#bottom-nav a[aria-current=page]")).to_have_attribute("data-nav",route)
