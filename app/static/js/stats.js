@@ -1,4 +1,5 @@
 /* stats.js — 统计：能耗、花费、里程、日历（含月报）、年度报告 */
+import { loadActivity } from "./year-activity.js";
 import { barChart, donut, lineChart } from "./charts.js";
 import { CATEGORY_ICON, icon } from "./icons.js";
 import { navigate } from "./router.js";
@@ -132,10 +133,12 @@ function renderEnergyTab(body, v, rk, d) {
     ${tot.elec?.overall?.parking_balance ? html`<p class="tiny muted">综合电耗含停车段对账余量 ${num(tot.elec.overall.parking_balance)} kWh，静置损耗未计这部分</p>` : ""}
     ${tot.elec?.idle?.balance_conflicts ? html`<p class="tiny muted">${tot.elec.idle.balance_conflicts} 段桩侧对账待确认，实录 SOC 观测仅计入静置损耗</p>` : ""}
     <nav class="stats-jumps" aria-label="能耗章节"><button type="button" class="jump-chip" data-jump="${v.has_fuel ? 'c-fuel' : 'c-elec'}">看趋势</button><button type="button" class="jump-chip" data-jump="seg-list">查分段</button>${d.charging ? html`<button type="button" class="jump-chip" data-jump="charge-calibration">充电校准</button>` : ""}</nav>
-    ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势${helpTip("空心点表示估算段", "油耗趋势说明")}</span><span class="card-sub">${fuelT.length} 段 · L/100km</span></div>
-      <div id="c-fuel" class="${fuelT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
-    ${v.has_elec ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电耗趋势${helpTip("仅统计行驶段，不含静置耗电", "电耗趋势说明")}</span><span class="card-sub">${elecT.length} 段 · kWh/100km</span></div>
-      <div id="c-elec" class="${elecT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
+    <div class="chart-pair">
+      ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势${helpTip("空心点表示估算段", "油耗趋势说明")}</span><span class="card-sub">${fuelT.length} 段 · L/100km</span></div>
+        <div id="c-fuel" class="${fuelT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
+      ${v.has_elec ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电耗趋势${helpTip("仅统计行驶段，不含静置耗电", "电耗趋势说明")}</span><span class="card-sub">${elecT.length} 段 · kWh/100km</span></div>
+        <div id="c-elec" class="${elecT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
+    </div>
     <div class="card chart-card"><div class="card-head"><span class="card-title">每公里补能支出</span><span class="card-sub">当月油电实付 ÷ 里程，非行驶能耗</span></div><div id="c-cpk" class="${d.months.filter((m) => m.mileage > 0 && m.energy_cost_per_km != null).length < 2 ? "" : "chart-box"}"></div></div>
     ${d.charging ? chargingBlock(d.charging) : ""}
     ${comb.length ? html`<div class="section-title"><span>油电综合段</span><span>${d.combined_count ?? comb.length} 段</span></div>
@@ -291,6 +294,7 @@ function segList(v, d, filter = "all") {
 
 /* ---------- 花费 ---------- */
 
+let costView = "bars";
 async function costTab(body, v) {
   const rk = pref("cost_range", "12m");
   const scope = pref("cost_scope", "vehicle");
@@ -328,18 +332,36 @@ function renderCostTab(body, v, rk, scope, d) {
         <div class="kpi-value num" id="cost-paid"></div><div class="kpi-foot"><span class="tiny muted" id="cost-paid-note"></span></div></div>
       <div class="kpi card"><div class="kpi-label">每公里成本${helpTip(HELP_CPK, "每公里成本说明")}</div><div class="kpi-value num">${d.cost_per_km != null ? "¥" + fixed(d.cost_per_km) : "–"}</div><div class="kpi-foot"><span class="tiny muted">含摊销 · ${d.cost_per_km != null && d.amortized_cents != null ? money(d.amortized_cents) + " ÷ " : ""}${km(d.mileage)} km</span></div></div>
     </div>
-    <div class="card chart-card"><div class="card-head"><span class="card-title monthly-title">${d.energy_cost_missing ? "月度已知实付" : "月度实付"}<span class="tiny muted" style="font-weight:400">元${hasSummary ? "（含历史汇总）" : ""}</span></span>
-      <div class="segmented" id="c-mmode" style="padding:2px"><button data-v="all" class="${mMode === "all" ? "on" : ""}" style="height:28px;font-size:12px;padding:0 12px">全部</button><button data-v="energy" class="${mMode === "energy" ? "on" : ""}" style="height:28px;font-size:12px;padding:0 12px">仅油电</button></div></div>
+    <div class="card chart-card">
+      <div class="card-head wrap"><span class="card-title monthly-title">${d.energy_cost_missing ? "月度已知实付" : "月度实付"}<span class="tiny muted">元${hasSummary ? "（含历史汇总）" : ""}</span></span>
+        <div class="segmented chart-switch" id="c-view" aria-label="图表类型"><button class="${costView === "bars" ? "on" : ""}" data-v="bars">柱状图</button><button class="${costView === "heat" ? "on" : ""}" data-v="heat">热力图</button></div>
+      </div>
+      <div class="segmented chart-switch" id="c-mmode"><button data-v="all" class="${mMode === "all" ? "on" : ""}">全部</button><button data-v="energy" class="${mMode === "energy" ? "on" : ""}">仅油电</button></div>
+      <div id="cost-heat" hidden></div>
       <div id="c-month" class="chart-box"></div>
       <div class="legend inline" id="c-mleg"></div></div>
     <div class="grid-2 resp-2">
-      <div class="card"><div class="card-head"><span class="card-title">分类</span></div>
-        <div class="donut-row"><div id="c-donut"></div>
-        <div class="legend">${d.categories.slice(0, 7).map((c) => html`<div class="lg-row"><i class="lg-dot ${catTone(c.key)}"></i><span class="grow">${c.label}</span><span class="num">${money(c.cents, { digits: 0 })}</span><span class="muted tiny">${c.share != null ? num(c.share * 100, 0) + "%" : ""}</span></div>`)}</div></div></div>
+      <div class="card" id="cost-categories">
+        <div class="card-head wrap">
+          <span class="card-title">${d.energy_cost_missing ? "已知实付分类" : "花费分类"}</span>
+          <div class="segmented chart-switch" id="cat-view"><button class="on" data-v="ring">环图</button><button data-v="rank">排行</button></div>
+        </div>
+        <div class="donut-row">
+          <div id="c-donut"></div>
+          <div class="legend">${d.categories.map(c => html`<div class="lg-row" style="--share:${(c.share || 0) * 100}%;--tone:var(--${catTone(c.key)})">
+            <i class="lg-dot ${catTone(c.key)}"></i><span class="grow">${c.label}</span>
+            <span class="num">${money(c.cents, { digits: 2 })}</span>
+            <span class="muted tiny">${c.share != null ? num(c.share * 100, 1) + "%" : "–"}</span>
+          </div>`)}</div>
+        </div>
+        ${d.categories.length > 7 ? html`<p class="tiny muted cat-more">图例显示前7类，排行可查全部${d.categories.length}类</p>` : ""}
+      </div>
       <div class="card chart-card"><div class="card-head"><span class="card-title">累计实付</span></div><div id="c-cum" class="chart-box"></div></div>
     </div>
-    ${d.prices?.fuel?.length > 1 ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油价走势</span><span class="card-sub">元/L（实付）</span></div><div id="c-pf" class="chart-box"></div></div>` : ""}
-    ${d.prices?.elec?.length > 1 ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电价走势</span><span class="card-sub">元/度（实付）</span></div><div id="c-pe" class="chart-box"></div></div>` : ""}
+    <div class="chart-pair">
+      ${d.prices?.fuel?.length > 1 ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油价走势</span><span class="card-sub">元/L（实付）</span></div><div id="c-pf" class="chart-box"></div></div>` : ""}
+      ${d.prices?.elec?.length > 1 ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot elec"></i>电价走势</span><span class="card-sub">元/度（实付）</span></div><div id="c-pe" class="chart-box"></div></div>` : ""}
+    </div>
     ${d.places?.length ? html`<div class="section-title"><span>常去的地点</span></div><div class="card flush list">${d.places.slice(0, 8).map((p) => html`<div class="list-item">
       <span class="ico sm ${p.kind === "fuel" ? "fuel" : "elec"}">${raw(icon(p.kind === "fuel" ? "fuel" : "bolt", 16))}</span><span class="grow">${p.name}<div class="tiny muted">${p.count} 次 · ${money(p.cents, { digits: 0 })}</div></span>
       <span class="num">${p.avg_price != null ? "¥" + fixed(p.avg_price, p.kind === "fuel" ? 2 : 3) : "–"}<small class="muted">/${p.kind === "fuel" ? "L" : "度"}</small></span></div>`)}</div>` : ""}`);
@@ -347,6 +369,9 @@ function renderCostTab(body, v, rk, scope, d) {
   $("#cost-paid-note", body).textContent = paidNote;
   const labels = months.map((m) => m.month.slice(2).replace("-", "/"));
   const yuan = (x) => (x / 100);
+  const matrix = $("#cost-heat", body);
+  const bars = $("#c-month", body);
+  const legend = $("#c-mleg", body);
   const drawMonthChart = (mode) => {
     const allCats = [
       { name: "加油", color: "fuel", values: months.map((m) => yuan(m.fuel)) },
@@ -356,18 +381,31 @@ function renderCostTab(body, v, rk, scope, d) {
       { name: "其他", color: "snapshot", values: months.map((m) => yuan(m.other)) },
     ];
     const ser = mode === "energy" ? allCats.slice(0, 2) : allCats;
-    barChart($("#c-month", body), {
+    matrix.hidden = costView !== "heat";
+    bars.hidden = legend.hidden = !matrix.hidden;
+    if (!matrix.hidden) {
+      drawCostHeat(matrix, months, ser, scope === "vehicle" ? v.id : null);
+      return;
+    }
+    barChart(bars, {
       labels, stacked: true, fmt: (x) => (x >= 1000 ? (x / 1000).toFixed(1) + "k" : Math.round(x)), tipFmt: (x) => "¥" + num(x),
       series: ser,
     });
-    $("#c-mleg", body).innerHTML = String(html`${ser.map((s) => html`<span><i class="lg-dot ${s.color}"></i>${s.name}</span>`)}`);
+    legend.innerHTML = String(html`${ser.map((s) => html`<span><i class="lg-dot ${s.color}"></i>${s.name}</span>`)}`);
   };
   drawMonthChart(mMode);
-  bindSegmented($("#c-mmode", body), (mode) => {
+  const currentMode = bindSegmented($("#c-mmode", body), (mode) => {
     savePref("cost_month_mode", mode);
     drawMonthChart(mode);
   });
-  donut($("#c-donut", body), { items: d.categories.map((c) => ({ label: c.label, value: c.cents, color: catTone(c.key) })), size: 140, thickness: 18,
+  bindSegmented($("#c-view", body), (type) => {
+    costView = type;
+    drawMonthChart(currentMode());
+  });
+  bindSegmented($("#cat-view", body), type => {
+    $("#cost-categories", body).classList.toggle("ranked", type === "rank");
+  });
+  donut($("#c-donut", body), { items: d.categories.filter(c => c.cents > 0).map(c => ({ label: c.label, value: c.cents, color: catTone(c.key) })), size: 140, thickness: 18,
     center: `<b class="num">${esc(money(d.total_cents, { digits: 0 }))}</b><small>合计</small>` });
   const cumulative = months.map((m) => yuan(m.cumulative));
   const partial = months.map((m) => Boolean(m.cumulative_missing));
@@ -389,6 +427,83 @@ function renderCostTab(body, v, rk, scope, d) {
   const count = (rows) => rows.reduce((a, r) => ((a[r.group] = (a[r.group] || 0) + 1), a), {});
   if (d.prices?.fuel?.length > 1) priceChart("#c-pf", d.prices.fuel, count(d.prices.fuel), gradeLabel);
   if (d.prices?.elec?.length > 1) priceChart("#c-pe", d.prices.elec, count(d.prices.elec), (k) => CHARGE_LABEL[k] || k);
+}
+
+// 与堆叠柱共用月份和分类，所有行使用同一金额标尺。
+function drawCostHeat(box, months, series, vehicleId) {
+  if (!months.length) {
+    box.innerHTML = '<p class="muted small">暂无月度数据</p>';
+    return;
+  }
+  const peak = Math.max(0, ...series.flatMap(s => s.values));
+  box.innerHTML = String(html`
+    <div class="heat-scroll"><table class="cost-matrix" style="min-width:${72 + months.length * 52}px">
+      <thead><tr><th scope="col">分类</th>${months.map(m => html`<th scope="col">${m.month.slice(2).replace("-", "/")}${m.energy_cost_missing ? "*" : ""}</th>`)}</tr></thead>
+      <tbody>${series.map(s => html`<tr style="--tone:var(--${s.color})">
+        <th scope="row">${s.name}</th>${s.values.map((x, i) => {
+          const m = months[i];
+          const note = m.energy_cost_missing ? ` · 当月有${m.energy_cost_missing}笔补能金额未填` : "";
+          const label = `${m.month} · ${s.name} · ${x > 0 ? "¥" + fixed(x) : "无已知支出"}${note}`;
+          const level = x > 0 ? 15 + 85 * Math.sqrt(x / peak) : 0;
+          return html`<td><button data-month="${m.month}" tabindex="-1" title="${label}" style="--level:${level.toFixed(1)}%" aria-label="${label}"></button></td>`;
+        })}
+      </tr>`)}</tbody>
+    </table></div>
+    <div class="heat-detail">
+      <output class="small num"></output>
+      ${vehicleId ? html`<button class="link-btn">查看该月日历 ›</button>` : ""}
+    </div>
+    <p class="tiny muted">颜色越深，已知实付越高。空白表示无已知支出。${months.some(m => m.energy_cost_missing) ? "* 当月有补能金额未填。" : ""}</p>`);
+  const scroll = $(".heat-scroll", box);
+  const output = $("output", box);
+  const cells = $$("td button", box);
+  const reveal = cell => {
+    const rect = cell.getBoundingClientRect();
+    const left = rect.left - scroll.getBoundingClientRect().left;
+    if (left < 70 || left + rect.width > scroll.clientWidth) {
+      scroll.scrollLeft += left + rect.width / 2 - (scroll.clientWidth + 70) / 2;
+    }
+  };
+  let selected;
+  const select = cell => {
+    if (selected) {
+      selected.tabIndex = -1;
+      selected.classList.remove("selected");
+    }
+    selected = cell;
+    selected.tabIndex = 0;
+    reveal(cell);
+    selected.classList.add("selected");
+    output.textContent = selected.getAttribute("aria-label");
+  };
+  // 默认选中最近有支出的月份中金额最高的类别。
+  const last = months.findLastIndex((_, i) => series.some(s => s.values[i] > 0));
+  const col = last < 0 ? months.length - 1 : last;
+  const row = series.reduce((best, s, i) => s.values[col] > series[best].values[col] ? i : best, 0);
+  select(cells[row * months.length + col]);
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => reveal(selected)).observe(scroll);
+  scroll.onclick = e => {
+    const cell = e.target.closest("td button");
+    if (cell) select(cell);
+  };
+  scroll.onkeydown = e => {
+    const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -months.length, ArrowDown: months.length }[e.key];
+    if (!delta || !e.target.matches("td button")) return;
+    e.preventDefault();
+    const i = cells.indexOf(e.target);
+    if (e.key === "ArrowLeft" && i % months.length === 0) return;
+    if (e.key === "ArrowRight" && (i + 1) % months.length === 0) return;
+    if (cells[i + delta]) {
+      select(cells[i + delta]);
+      selected.focus();
+    }
+  };
+  if (vehicleId) $(".heat-detail button", box).onclick = () => {
+    calendarVehicle = vehicleId;
+    calMonth = selected.dataset.month;
+    selectedDay = returnToDay = null;
+    navigate("/stats/calendar");
+  };
 }
 
 function catTone(key) {
@@ -421,8 +536,10 @@ function renderMileageTab(body, d) {
       <div class="kpi card"><div class="kpi-label">${raw(icon("route", 16))}近 60 天日均</div><div class="kpi-value num">${num(d.recent_daily, 1)}<small>km</small></div></div>
       <div class="kpi card"><div class="kpi-label">${raw(icon("history", 16))}长期日均</div><div class="kpi-value num">${num(d.daily_avg, 1)}<small>km</small></div></div>
     </div>
-    <div class="card chart-card"><div class="card-head"><span class="card-title">月度里程</span>${hasLy ? html`<span class="card-sub">虚线为去年同月</span>` : ""}</div><div id="c-mk" class="chart-box"></div></div>
-    <div class="card chart-card"><div class="card-head"><span class="card-title">累计里程</span></div><div id="c-odo" class="chart-box"></div></div>`);
+    <div class="chart-pair">
+      <div class="card chart-card"><div class="card-head"><span class="card-title">月度里程</span>${hasLy ? html`<span class="card-sub">虚线为去年同月</span>` : ""}</div><div id="c-mk" class="chart-box"></div></div>
+      <div class="card chart-card"><div class="card-head"><span class="card-title">累计里程</span></div><div id="c-odo" class="chart-box"></div></div>
+    </div>`);
   barChart($("#c-mk", body), {
     labels: months.map((m) => m.month.slice(2).replace("-", "/")),
     series: [{ name: "里程", color: "brand", values: months.map((m) => m.km) }],
@@ -437,6 +554,7 @@ function renderMileageTab(body, d) {
 
 let calMonth = null, selectedDay = null, calendarVehicle = null, returnToDay = null;
 
+let calendarMetric = "amount";
 async function calendarTab(body, v) {
   const subbar = $("#stats-subbar");
   if (subbar) subbar.innerHTML = "";
@@ -464,12 +582,29 @@ export function calendarAmount(day) {
   return missing ? `已知 ${amount}，${missing} 笔未填` : amount;
 }
 
+export function spendSplit(rep) {
+  if (!(rep.total_cents > 0)) return "";
+  const parts = [
+    ["fuel", "加油", rep.fuel_cents],
+    ["elec", "充电", rep.elec_cents],
+    ["expense", "其他", rep.other_cents],
+  ].filter(([, , value]) => value > 0);
+  return html`<div class="spend-split">
+    <span class="small muted">${rep.energy_cost_missing ? "已知实付" : "实付合计"}</span>
+    <b class="num">${money(rep.total_cents, { digits: 2 })}</b>
+    <div class="split-track" aria-hidden="true">${parts.map(([tone, , value]) => html`<i style="flex:${value};background:var(--${tone})"></i>`)}</div>
+    <div class="legend inline">${parts.map(([tone, label, value]) => html`<span><i class="lg-dot ${tone}"></i>${label} ${money(value, { digits: 2 })}</span>`)}</div>
+  </div>`;
+}
+
 function renderCalendarTab(body, v, d) {
   const [y, m] = calMonth.split("-").map(Number);
   const first = new Date(y, m - 1, 1);
   const daysIn = new Date(y, m, 0).getDate();
   const lead = (first.getDay() + 6) % 7;
-  const maxCents = Math.max(1, ...Object.values(d.days).map((x) => x.cents));
+  const byCount = calendarMetric === "count";
+  const metric = info => byCount ? info.items.length : info.cents;
+  const peak = Math.max(1, ...Object.values(d.days).map(metric));
   const today = todayISO();
   const sel = selectedDay?.startsWith(calMonth) ? selectedDay : null;
   const cells = [];
@@ -477,11 +612,17 @@ function renderCalendarTab(body, v, d) {
   for (let day = 1; day <= daysIn; day++) {
     const key = `${calMonth}-${String(day).padStart(2, "0")}`;
     const info = d.days[key];
-    const heat = info ? Math.min(info.cents / maxCents, 1) : 0;
-    cells.push(html`<button class="cal-cell ${info ? "has" : ""} ${key === today ? "today" : ""} ${key === sel ? "sel" : ""}" data-day="${key}" aria-label="${fmtDate(key,{year:true,week:true})}，${info ? info.items.length + ' 条记录' : '无记录'}" aria-pressed="false" style="--heat:${heat.toFixed(2)}">
+    const heat = info ? Math.sqrt(metric(info) / peak) : 0;
+    const amount = info ? calendarAmount(info) : "";
+    const label = info ? [info.items.length + "条记录", amount].filter(Boolean).join("，") : "无记录";
+    const compact = info?.cents ? (info.cents < 100 ? "<¥1" : "¥" + num(info.cents / 100, 0)) : "";
+    cells.push(html`<button class="cal-cell ${info ? "has" : ""} ${key === today ? "today" : ""}" data-day="${key}" aria-label="${fmtDate(key,{year:true,week:true})}，${label}" aria-pressed="false" style="--heat:${heat.toFixed(2)}">
       <span class="cal-num">${day}</span>
-      <span class="cal-dots">${(info?.kinds || []).map((k) => raw(`<i class="lg-dot ${k === "charge" ? "elec" : k === "expense" ? "expense" : k}"></i>`))}</span>
-      ${info?.cents ? html`<span class="cal-amt num">${info.cents < 100 ? "<¥1" : "¥" + (info.cents >= 100000 ? Math.round(info.cents / 100) : num(info.cents / 100, 0))}</span>` : ""}</button>`);
+      <span class="cal-dots">${(info?.kinds || []).map(k => {
+        const glyph = { charge: "bolt", expense: "wallet", fuel: "fuel", snapshot: "snapshot" }[k];
+        return html`<i class="lg-dot ${k === "charge" ? "elec" : k}">${glyph ? raw(icon(glyph, 13)) : ""}</i>`;
+      })}</span>
+      <span class="cal-amt num">${byCount && info ? info.items.length + "笔" : compact}</span></button>`);
   }
   const rep = d.report.report;
   const prev = d.report.prev;
@@ -490,14 +631,19 @@ function renderCalendarTab(body, v, d) {
       <div class="card cal-card">
         <div class="cal-head"><button class="icon-btn" data-mv="-1" aria-label="上个月">${raw(icon("left"))}</button>
           <b>${y} 年 ${m} 月</b><button class="icon-btn" data-mv="1" aria-label="下个月">${raw(icon("right"))}</button></div>
+        <div class="cal-options">
+          <div class="segmented chart-switch" id="cal-metric"><button data-v="amount" class="${byCount ? "" : "on"}">花费</button><button data-v="count" class="${byCount ? "on" : ""}">笔数</button></div>
+          <button class="chip sm" id="cal-today">今天</button>
+        </div>
         <div class="cal-week">${["一", "二", "三", "四", "五", "六", "日"].map((w) => html`<span>${w}</span>`)}</div>
         <div class="cal-grid">${cells}</div>
-        <div class="legend inline tiny"><span><i class="lg-dot fuel"></i>加油</span><span><i class="lg-dot elec"></i>充电</span><span><i class="lg-dot expense"></i>费用</span><span><i class="lg-dot snapshot"></i>快照</span><span class="muted">底色越深花费越多</span></div>
+        <div class="legend inline tiny"><span><i class="lg-dot fuel"></i>加油</span><span><i class="lg-dot elec"></i>充电</span><span><i class="lg-dot expense"></i>费用</span><span><i class="lg-dot snapshot"></i>快照</span><span class="muted">底色越深${byCount ? "笔数越多" : "已知花费越高"}</span></div>
       </div>
       <div class="stack">
         <div id="cal-day"></div>
         <div class="card month-report">
           <div class="card-head"><span class="card-title">${raw(icon("sparkle", 18))}${m} 月月报</span><a class="link-btn" data-link href="/stats/year/${y}">${y} 年度报告 ›</a></div>
+          ${spendSplit(rep)}
           <p class="report-sentence">${d.report.sentence}</p>${rep.summary_cents ? html`<details class="audit-fold"><summary>含账单补差 ${money(rep.summary_cents)}</summary><p class="small muted">逐笔支出按付款日，补差按账期分摊。本月补差 ${money(rep.summary_cents)}，不是实际消耗成本。</p></details>` : ""}
           <div class="report-grid">
             ${repItem("里程 · 比上月同期", km(rep.mileage) + " km", changeTag(rep.mileage, prev.mileage, { neutral: true, min: MIN_KM }))}
@@ -513,6 +659,19 @@ function renderCalendarTab(body, v, d) {
             ${rep.elec?.idle ? repItem(isEstimatedOnlyIdle(rep.elec.idle) ? "估算静置损耗" : "静置损耗", idleQuantity(rep.elec.idle)) : ""}
           </div></div>
       </div></div>`);
+  bindSegmented($("#cal-metric", body), mode => {
+    calendarMetric = mode;
+    const expanded = $(".month-report details", body)?.open;
+    renderCalendarTab(body, v, d);
+    if (expanded) $(".month-report details", body).open = true;
+    $(`#cal-metric [data-v="${mode}"]`, body).focus({ preventScroll: true });
+  });
+  $("#cal-today", body).onclick = () => {
+    if (calMonth === today.slice(0, 7)) return showDay(today);
+    selectedDay = today;
+    calMonth = today.slice(0, 7);
+    calendarTab(body, v);
+  };
   body.querySelectorAll("[data-mv]").forEach((b) => b.addEventListener("click", () => {
     const dd = new Date(y, m - 1 + +b.dataset.mv, 1);
     calMonth = `${dd.getFullYear()}-${String(dd.getMonth() + 1).padStart(2, "0")}`;
@@ -533,7 +692,14 @@ function renderCalendarTab(body, v, d) {
   });
   body.querySelector(".cal-grid").addEventListener("click", (e) => {
     const c = e.target.closest("[data-day]");
-    if (c) showDay(c.dataset.day);
+    if (!c) return;
+    showDay(c.dataset.day);
+    const day = $("#cal-day", body);
+    const nav = $("#bottom-nav")?.getBoundingClientRect();
+    const bottom = nav?.height ? nav.top : window.innerHeight;
+    if (day.getBoundingClientRect().top + 44 > bottom) {
+      day.scrollIntoView({ block: "start" });
+    }
   });
   const lastDay = Object.keys(d.days).sort().pop();
   showDay(sel || (calMonth === today.slice(0, 7) && d.days[today] ? today : lastDay || (calMonth === today.slice(0, 7) ? today : `${calMonth}-01`)));
@@ -569,8 +735,8 @@ export async function yearPage({ params }) {
   const el = view();
   if (!v) return navigate("/");
   el.innerHTML = String(skeleton(3, 160));
-  let active = true;
-  onLeave(() => { active = false; });
+  let active = true, controller;
+  onLeave(() => { active = false; controller?.abort(); });
   listen("vehicle-changed", () => yearPage({ params }));
   let seq = 0, lastSuccess = null;
   const owner = state.user;
@@ -578,19 +744,41 @@ export async function yearPage({ params }) {
   return refresh();
 
   async function refresh() {
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    const headers = { "X-Voltane-Account": String(owner.id) };
     const id = ++seq;
     const current = () => active && id === seq && owner === state.user && currentVehicle()?.id === v.id;
+    const denied = () => {
+      controller.abort();
+      el.replaceChildren();
+      forgetVehicle(v.id);
+    };
     try {
       const d = await api(`/api/stats/yearly-report?vehicle_id=${v.id}&year=${year}`, {
-        headers: { "X-Voltane-Account": String(owner.id) }
+        headers, signal
       });
       if (current()) {
         renderYear(el, year, d, v);
+        const activity = $("#year-activity", el);
+        if (activity && d.has_activity !== false) {
+          loadActivity(activity, d, v, {
+            headers, signal, current, denied,
+            calendar(month) {
+              calendarVehicle = v.id;
+              calMonth = month;
+              selectedDay = returnToDay = null;
+              navigate("/stats/calendar");
+            },
+          });
+        }
         lastSuccess = fmtDate(new Date(), { time:true });
       }
     } catch (e) {
       if (!current()) return;
-      if (e.status === 403 || e.status === 404) { el.replaceChildren(); forgetVehicle(v.id); return; }
+      if (e.status === 403 || e.status === 404) return denied();
+      $("#year-activity", el)?.remove();
       const previous = el.querySelector(".year-head");
       if (!previous) el.replaceChildren();
       el.querySelector("[data-year-retry]")?.remove();
@@ -631,9 +819,10 @@ function renderYear(el, year, d, v) {
       ${v.has_fuel && r.fuel?.drive ? html`<div class="kpi card"><div class="kpi-label">${raw(icon("fuel", 16))}平均油耗</div><div class="kpi-value num">${r.fuel?.drive ? num(r.fuel.drive.per100) : "–"}<small>L/100km</small></div></div>` : ""}
       ${v.has_elec && r.elec?.drive ? html`<div class="kpi card"><div class="kpi-label">${raw(icon("bolt", 16))}平均电耗</div><div class="kpi-value num">${r.elec?.drive ? num(r.elec.drive.per100) : "–"}<small>kWh/100km</small></div></div>` : ""}
     </div>
+    <section id="year-activity" aria-label="记账活动">正在加载记账日历…</section>
     <div class="grid-2 resp-2">
       <div class="card"><div class="card-head"><span class="card-title">每月里程</span><span class="card-sub">km</span></div><div id="y-km" class="chart-box"></div></div>
-      <div class="card"><div class="card-head"><span class="card-title">月度实付</span><span class="card-sub">元</span></div><div id="y-cost" class="chart-box"></div>
+      <div class="card"><div class="card-head"><span class="card-title">${r.energy_cost_missing ? "月度已知实付" : "月度实付"}</span><span class="card-sub">元</span></div><div id="y-cost" class="chart-box"></div>
         <div class="legend inline"><span><i class="lg-dot elec"></i>油电补能</span><span><i class="lg-dot expense"></i>其他费用</span></div></div>
     </div>
     <div class="grid-2 resp-2">

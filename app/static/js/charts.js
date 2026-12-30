@@ -43,7 +43,7 @@ function attachTooltip(el, svg, { count, xAt, content, guide = true, h, top }) {
   const line = svg.querySelector(".guide");
   const pick = (clientX) => {
     const r = svg.getBoundingClientRect();
-    const x = clientX - r.left;
+    const x = r.width ? (clientX - r.left) * svg.viewBox.baseVal.width / r.width : 0;
     let best = 0;
     let bd = Infinity;
     for (let i = 0; i < count; i++) {
@@ -66,7 +66,8 @@ function attachTooltip(el, svg, { count, xAt, content, guide = true, h, top }) {
     tip.classList.remove("hidden");
     const x = xAt(i);
     const tw = tip.offsetWidth;
-    tip.style.left = Math.min(Math.max(x - tw / 2, 0), el.clientWidth - tw) + "px";
+    const renderedX = x * svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
+    tip.style.left = Math.max(0, Math.min(renderedX - tw / 2, el.clientWidth - tw)) + "px";
     tip.style.top = (top ?? 0) + "px";
     if (guide && line) {
       line.setAttribute("x1", x);
@@ -144,7 +145,7 @@ export function lineChart(el, { labels, series, height = 200, unit = "", fmt = f
     const y = (v) => padT + (1 - (v - lo) / (hi - lo)) * (h - padT - padB);
     const ticks = ticksOf(lo, hi);
     const step = Math.max(1, Math.ceil(n / Math.floor((w - padL) / 64)));
-    let s = `<svg width="${w}" height="${h}" class="chart-svg">${yAxis(ticks, y, w - padR, padL, fmt)}`;
+    let s = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" class="chart-svg">${yAxis(ticks, y, w - padR, padL, fmt)}`;
     let lastLbl = null;
     labels.forEach((l, i) => {
       if (i % step === 0 || i === n - 1) {
@@ -230,7 +231,7 @@ export function barChart(el, { labels, series, height = 200, stacked = false, un
     const xAt = (i) => padL + bw * i + bw / 2;
     const y = (v) => padT + (1 - v / max) * (h - padT - padB);
     const barW = Math.max(Math.min(bw * (stacked || series.length === 1 ? 0.56 : 0.8), 34), 3);
-    let s = `<svg width="${w}" height="${h}" class="chart-svg">${yAxis(ticks, y, w - padR, padL, fmt)}`;
+    let s = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" class="chart-svg">${yAxis(ticks, y, w - padR, padL, fmt)}`;
     const maxLblLen = Math.max(...labels.map((l) => String(l).length));
     const minCellW = maxLblLen <= 3 ? 26 : 44;
     const step = Math.max(1, Math.ceil(n / Math.floor((w - padL) / minCellW)));

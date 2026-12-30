@@ -178,6 +178,7 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
   window.addEventListener("pagehide", flushDraft);
   const titleOf = (k) => (k === "expense" ? "记费用" : KIND_TITLE[k]);
   await sheet({
+    subtitle: v.name,
     title: queuedItem ? "编辑本机待同步记录" : isEdit ? (finish ? "结束充电" : "编辑" + KIND_TITLE[kind]) : titleOf(kind),
     onClose() {
       window.removeEventListener("pagehide", flushDraft);
@@ -187,7 +188,7 @@ export async function openRecordForm({ kind = "fuel", record = null, finish = fa
     },
     render(body, ctx) {
       body.innerHTML = String(html`
-        ${!isEdit ? html`<div class="segmented kind-seg" style="margin-bottom:14px">${kinds.map((k) =>
+        ${!isEdit ? html`<div class="segmented kind-seg">${kinds.map((k) =>
           html`<button type="button" data-v="${k}" aria-pressed="${k===kind}" data-tone="${k === "charge" ? "elec" : k === "expense" ? "expense" : k}" class="${k === kind ? "on" : ""}">${raw(icon(k === "fuel" ? "fuel" : k === "charge" ? "bolt" : k === "snapshot" ? "gauge" : "receipt", 16))}${k === "snapshot" ? "快照" : KIND_TITLE[k]}</button>`)}</div>` : ""}
         <div data-form-slot></div>`);
       const seg = $(".kind-seg", body);
@@ -231,6 +232,7 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
   // 类型切换时丢弃旧表单及其监听器，避免旧费用草稿处理器写入新的加油表单。
   const form = document.createElement("form");
   form.className = "rec-form stack";
+  form.dataset.kind = st.kind;
   form.autocomplete = "off";
   form.noValidate = true;
   form.addEventListener("submit", e => e.preventDefault());
@@ -247,6 +249,7 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
   st.prefill = { places: [], recent_notes: [] };
   const time = record?.occurred_at || keep?.occurred_at || localISO();
   const detailed = v.record_style !== "simple";
+  const compact = window.matchMedia("(max-width: 767px)").matches;
 
   if (kind === "expense") {
     const update = renderExpense(form, ctx, v, st, { record, time, keep, preset });
@@ -269,37 +272,48 @@ function renderForm(body, ctx, v, st, { record, finish = false, keep = null, pre
 
   form.innerHTML = String(html`
     ${record?.status === "in_progress" && kind === "charge" && !finish ? html`<p class="callout">仍在充电中。保存修改不会结束充电。</p>` : ""}
-    ${kind === "charge" && !record ? html`<div class="segmented charge-stage" data-stage><button type="button" data-step="bill" class="on" aria-pressed="true">已充完 · 记账单</button><button type="button" data-step="start" aria-pressed="false">刚插枪 · 记开始</button></div>` : ""}
-    ${kind === "charge" ? html`<div class="charge-bill">${moneyTriple("charge")}<div class="tariff-note tiny muted hidden"></div></div>` : ""}
-    ${!record ? html`<div class="row between hidden" data-previous><span class="tiny muted"></span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
-    ${odoField()}
-    ${timeField(time)}
-    ${kind === "fuel" ? html`
-      <div class="field"><label>标号</label><div class="chips" data-grade>${FUEL_GRADES.map((g) => html`<button type="button" class="chip sm" data-v="${g}">${gradeLabel(g)}</button>`)}</div></div>
-      ${moneyTriple("fuel")}
-      <label class="switch big-switch"><span class="switch-text"><span>${raw(icon("fuel", 18))} 加满</span><small>加满之间的油耗最准</small></span><input type="checkbox" name="fuel_is_full" checked><span class="track"></span></label>
-      ${levelBlock(false)}` : ""}
-    ${kind === "charge" ? html`
-      <div class="field"><label>方式</label><div class="chips" data-ctype>${Object.entries(CHARGE_LABEL).map(([k, l]) => html`<button type="button" class="chip sm" data-v="${k}">${l}</button>`)}</div></div>
-      <div class="grid-2 soc-pair">${levelField("soc_before_pct", "充前电量")}${levelField("soc_after_pct", "充后电量")}</div>
-      <label class="switch charge-bill"><span class="switch-text"><span data-charge-limit>充到上限（${num(st.limitSoc ?? v.charge_limit_pct)}%）</span></span><input type="checkbox" name="charge_to_limit"><span class="track"></span></label>
-` : ""}
-    ${kind === "snapshot" ? html`${levelBlock(false)}
-      <div class="field"><label>标签</label><div class="chips" data-snap>${["before_park", "after_park", "month_start", "other"].map((t) => html`<button type="button" class="chip sm" data-v="${t}">${SNAPSHOT_TAGS[t]}</button>`)}</div><p class="hint" data-park-help hidden>停车前后各记一次，可估算静置耗电。</p></div>` : ""}
-    ${kind !== "snapshot" ? placeChips(p?.places || [], kind) : ""}
-    <details class="more" ${record && hasMore(record, kind) ? "open" : ""}><summary>${raw(icon("down", 16))}更多</summary><div class="stack">
-      ${kind !== "snapshot" ? amountModeButton() : ""}
-      ${kind === "fuel" ? html`<div class="grid-2">${gaugeField("fuel_level_before_pct", "加油前油量", v)}<div class="after-wrap">${gaugeField("fuel_level_after_pct", "加油后油量", v)}</div></div>` : ""}
-      ${levelBlock(true)}
-      ${kind === "charge" ? html`<div class="grid-3 charge-bill">${numField("charge_minutes", "时长", "分钟", { mode: "numeric" })}${numField("energy_fee", "电费", "元", { mode: "text" })}${numField("service_fee", "服务费", "元", { mode: "text" })}</div>
-        ${numField("extra_fee", "占位/停车费", "元", { mode: "text", hint: "计入花费，不计入电价" })}` : ""}
-      ${kind === "fuel" ? numField("extra_fee", "其他费用（洗车等）", "元", { mode: "text", hint: "计入花费，不计入油价" }) : ""}
-      ${kind !== "snapshot" ? html`<label class="switch"><span class="switch-text"><span>这之前有漏记的${kind === "fuel" ? "加油" : "充电"}</span><small>勾选后跳过上一段能耗计算，避免拉高平均值</small></span><input type="checkbox" name="missed_before"><span class="track"></span></label>` : ""}
-    </div></details>
-    <p class="small muted charge-bill" data-paid-preview hidden></p>
-    <div class="field"><label>备注</label>
-      <div class="chips hidden" data-notes></div>
-      <textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
+    <section class="entry-group">
+      <h3>${kind === "snapshot" ? "车辆状态" : "记账信息"}</h3>
+      ${kind === "charge" && !record ? html`<div class="segmented charge-stage" data-stage><button type="button" data-step="bill" class="on" aria-pressed="true">已充完 · 记账单</button><button type="button" data-step="start" aria-pressed="false">刚插枪 · 记开始</button></div>` : ""}
+      ${kind === "charge" ? html`<div class="charge-bill">${moneyTriple("charge")}<div class="tariff-note tiny muted hidden"></div></div>` : ""}
+      ${!record ? html`<div class="row between hidden" data-previous><span class="tiny muted"></span><button type="button" class="link-btn tiny" data-same>${raw(icon("copy", 14))} 同上次</button></div>` : ""}
+      ${kind === "fuel" ? html`
+        <div class="field"><label>标号</label><div class="chips" data-grade>${FUEL_GRADES.map((g) => html`<button type="button" class="chip sm" data-v="${g}">${gradeLabel(g)}</button>`)}</div></div>` : ""}
+      ${kind === "fuel" ? moneyTriple("fuel") : ""}
+      ${odoField()}
+      ${timeField(time)}
+      ${kind === "fuel" ? html`
+        <label class="switch big-switch"><span class="switch-text"><span>${raw(icon("fuel", 18))} 加满</span><small>加满之间的油耗最准</small></span><input type="checkbox" name="fuel_is_full" checked><span class="track"></span></label>` : ""}
+      ${kind === "charge" ? html`
+        <div class="field"><label>方式</label><div class="chips" data-ctype>${Object.entries(CHARGE_LABEL).map(([k, l]) => html`<button type="button" class="chip sm" data-v="${k}">${l}</button>`)}</div></div>` : ""}
+      ${kind === "snapshot" ? levelBlock(false) : ""}
+    </section>
+    <section class="entry-group">
+      <div class="entry-state">
+        <h3>${kind === "snapshot" ? "标签与备注" : "车辆状态与地点"}</h3>
+        ${kind === "fuel" ? levelBlock(false) : ""}
+        ${kind === "charge" ? html`
+          <div class="grid-2 soc-pair">${levelField("soc_before_pct", "充前电量")}${levelField("soc_after_pct", "充后电量")}</div>
+          <label class="switch charge-bill"><span class="switch-text"><span data-charge-limit>充到上限（${num(st.limitSoc ?? v.charge_limit_pct)}%）</span></span><input type="checkbox" name="charge_to_limit"><span class="track"></span></label>
+        ` : ""}
+        ${kind === "snapshot" ? html`
+          <div class="field"><label>标签</label><div class="chips" data-snap>${["before_park", "after_park", "month_start", "other"].map((t) => html`<button type="button" class="chip sm" data-v="${t}">${SNAPSHOT_TAGS[t]}</button>`)}</div><p class="hint" data-park-help hidden>停车前后各记一次，可估算静置耗电。</p></div>` : ""}
+        ${kind !== "snapshot" ? placeChips(p?.places || [], kind) : ""}
+        <details class="more" ${kind === "snapshot" ? "hidden" : ""} ${record && !compact && hasMore(record, kind) ? "open" : ""}><summary>${raw(icon("down", 16))}补充信息</summary><div class="stack">
+          ${kind !== "snapshot" ? amountModeButton() : ""}
+          ${kind === "fuel" ? html`<div class="grid-2">${gaugeField("fuel_level_before_pct", "加油前油量", v)}<div class="after-wrap">${gaugeField("fuel_level_after_pct", "加油后油量", v)}</div></div>` : ""}
+          ${levelBlock(true)}
+          ${kind === "charge" ? html`<div class="grid-3 charge-bill">${numField("charge_minutes", "时长", "分钟", { mode: "numeric" })}${numField("energy_fee", "电费", "元", { mode: "text" })}${numField("service_fee", "服务费", "元", { mode: "text" })}</div>
+            ${numField("extra_fee", "占位/停车费", "元", { mode: "text", hint: "计入花费，不计入电价" })}` : ""}
+          ${kind === "fuel" ? numField("extra_fee", "其他费用（洗车等）", "元", { mode: "text", hint: "计入花费，不计入油价" }) : ""}
+          ${kind !== "snapshot" ? html`<label class="switch"><span class="switch-text"><span>这之前有漏记的${kind === "fuel" ? "加油" : "充电"}</span><small>勾选后跳过上一段能耗计算，避免拉高平均值</small></span><input type="checkbox" name="missed_before"><span class="track"></span></label>` : ""}
+        </div></details>
+        <p class="small muted charge-bill" data-paid-preview hidden></p>
+      </div>
+      <div class="field"><label>备注</label>
+        <div class="chips hidden" data-notes></div>
+        <textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div>
+    </section>
     <div class="form-error" role="alert"></div>`);
 
   labelFields(form);
@@ -1499,24 +1513,29 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
   const cat = record?.category || preset.category || "maintenance";
   const frequent = ["maintenance","parking","toll"];
   form.innerHTML = String(html`
-    <div class="field"><label>实付金额</label><div class="input-wrap"><input class="input num big-input" name="amount" inputmode="decimal" placeholder="0.00"><span class="unit">元</span></div></div>
-    <div class="field"><label>费用类别</label><div class="rec-filterbar cat-grid-quick">
-      ${frequent.map(k=>html`<button type="button" class="chip sm" data-cat="${k}">${EXPENSE_LABEL[k]}</button>`)}
-      <select aria-label="其他费用类别" class="chip sm" data-extra-cat><option value="">更多类别…</option>${Object.entries(EXPENSE_LABEL).filter(([k])=>!frequent.includes(k)).map(([k,l])=>html`<option value="${k}">${l}</option>`)}</select>
-    </div></div>
-    <div class="ins-block stack hidden">
-      <details class="audit-fold" data-split-insurance><summary>按险种拆分</summary>
-        <div class="ins-items">${INSURANCE_ITEMS.map((n) => html`<div class="input-wrap"><span class="ins-name">${n}</span><input class="input num" data-ins="${n}" inputmode="decimal" placeholder="–"><span class="unit">元</span></div>`)}</div></details>
-      <div class="grid-2"><div class="field"><label>保险起期</label><input class="input" type="date" name="period_start"></div>
-        <div class="field"><label>保险止期（选填）</label><input class="input" type="date" name="period_end"></div></div>
-      <span class="hint tiny muted">填止期才更新到期提醒。</span>
-    </div>
-    ${timeField(time)}
-    <details class="more" data-exp-more><summary>${raw(icon("down", 16))}更多信息</summary><div class="stack">${amountModeButton()}
-    ${numField("odometer_km", "里程（可选）", "km", { mode: "numeric", ph: "输入仪表盘总里程" })}
-    <div class="grid-2"><div class="field"><label>名称（可选）</label><input class="input" name="title" maxlength="64" placeholder="如：小保养"></div>
-      <div class="field"><label>商家（可选）</label><input class="input" name="vendor" maxlength="64" placeholder="如：4S 店"></div></div>
-    <div class="field"><label>备注</label><textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div></div></details>
+    <section class="entry-group">
+      <h3>费用信息</h3>
+      <div class="field"><label>实付金额</label><div class="input-wrap"><input class="input num big-input" name="amount" inputmode="decimal" placeholder="0.00"><span class="unit">元</span></div></div>
+      <div class="field"><label>费用类别</label><div class="rec-filterbar cat-grid-quick">
+        ${frequent.map(k=>html`<button type="button" class="chip sm" data-cat="${k}">${EXPENSE_LABEL[k]}</button>`)}
+        <select aria-label="其他费用类别" class="chip sm" data-extra-cat><option value="">更多类别…</option>${Object.entries(EXPENSE_LABEL).filter(([k])=>!frequent.includes(k)).map(([k,l])=>html`<option value="${k}">${l}</option>`)}</select>
+      </div></div>
+      <div class="ins-block stack hidden">
+        <details class="audit-fold" data-split-insurance><summary>按险种拆分</summary>
+          <div class="ins-items">${INSURANCE_ITEMS.map((n) => html`<div class="input-wrap"><span class="ins-name">${n}</span><input class="input num" data-ins="${n}" inputmode="decimal" placeholder="–"><span class="unit">元</span></div>`)}</div></details>
+        <div class="grid-2"><div class="field"><label>保险起期</label><input class="input" type="date" name="period_start"></div>
+          <div class="field"><label>保险止期（选填）</label><input class="input" type="date" name="period_end"></div></div>
+        <span class="hint tiny muted">填止期才更新到期提醒。</span>
+      </div>
+      ${timeField(time)}
+    </section>
+    <section class="entry-group">
+      <details class="more" data-exp-more><summary>${raw(icon("down", 16))}更多信息</summary><div class="stack">${amountModeButton()}
+      ${numField("odometer_km", "里程（可选）", "km", { mode: "numeric", ph: "输入仪表盘总里程" })}
+      <div class="grid-2"><div class="field"><label>名称（可选）</label><input class="input" name="title" maxlength="64" placeholder="如：小保养"></div>
+        <div class="field"><label>商家（可选）</label><input class="input" name="vendor" maxlength="64" placeholder="如：4S 店"></div></div>
+      <div class="field"><label>备注</label><textarea class="input" name="note" rows="2" maxlength="500" placeholder="可不填"></textarea></div></div></details>
+    </section>
     <div class="form-error" role="alert"></div>`);
   labelFields(form);
   wireAmountMode(form);
@@ -1595,7 +1614,7 @@ function renderExpense(form, ctx, v, st, { record, time, keep, preset }) {
     syncCat();
   });
   syncCat();
-  $("[data-exp-more]",form).open = [form.vendor,form.title,form.note,form.odometer_km].some(i=>!!i?.value);
+  $("[data-exp-more]",form).open = window.matchMedia("(min-width: 960px)").matches || [form.vendor,form.title,form.note,form.odometer_km].some(i=>!!i?.value);
   $("[data-split-insurance]",form).open = $$("[data-ins]",form).some(i=>!!i.value);
   updatePlaceholder();
   ctx.setFoot(String(html`${!record ? html`<button type="button" class="btn btn-ghost" data-again>${state.offlineOnly ? "存到本机并再记" : "保存并再记"}</button>` : ""}

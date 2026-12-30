@@ -47,8 +47,7 @@ function shared(vid) {
 export function itemRow(it, { showDate = true } = {}) {
   const estimatedOdo = it.type === "record" && (it.odometer_estimated || it.odometer_km == null);
   const sub = [];
-  if (showDate) sub.push(relDay(it.occurred_at, { week: false }) + " " + it.occurred_at.slice(11, 16));
-  else sub.push(it.occurred_at.slice(11, 16));
+  const time = (showDate ? relDay(it.occurred_at, { week: false }) + " " : "") + it.occurred_at.slice(11, 16);
   if (it.odometer_km != null && !it.odometer_estimated) sub.push(km(it.odometer_km) + " km");
   if (it.place_name) sub.push(it.place_name);
   if (it.type === "expense" && it.vendor) sub.push(it.vendor);
@@ -68,7 +67,7 @@ export function itemRow(it, { showDate = true } = {}) {
   return html`<button class="list-item rec-row ${it.pending ? "pending" : ""}" data-type="${it.type}" data-id="${it.id ?? ""}" data-duplicate="${it.duplicate ? it.client_id : ""}">
     ${itemIcon(it)}
     <span class="grow"><span class="rec-title"><span class="t">${itemTitle(it)}</span> ${tags}</span>
-      <span class="rec-sub">${author ? html`<span class="rec-mobile-only">${author} · </span>` : ""}${sub.join(" · ")}</span></span>
+      <span class="rec-sub">${author ? html`<span class="rec-mobile-only">${author} · </span>` : ""}<span class="rec-time">${time}</span>${sub.length ? html`<span class="rec-meta">${sub.join(" · ")}</span>` : ""}</span></span>
     <span class="rec-right">${cents != null ? html`<b class="num">${money(cents)}</b>` : it.kind === "snapshot" ? "" : html`<b class="faint">–</b>`}
       <span class="row ${badges.length > 1 ? "multi" : ""}" style="gap:4px;justify-content:flex-end">${badges}${shared(it.vehicle_id) ? avatar(it.created_by, "sm") : ""}</span></span>
   </button>`;

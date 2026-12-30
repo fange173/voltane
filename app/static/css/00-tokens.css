@@ -3,13 +3,11 @@
 :root {
   color-scheme: light;
 
-  --bg: #f3f4f8;
-  --bg-grad: radial-gradient(1200px 600px at 10% -10%, #e9ebff 0%, transparent 60%),
-             radial-gradient(900px 500px at 110% 0%, #e3f7ef 0%, transparent 55%);
+  --bg: #f7f8fa;
   --surface-1: #ffffff;
   --surface-2: #f6f7fb;
   --surface-3: #eceef5;
-  --seg-track: #dfe3ef;
+  --seg-track: #e9ebf0;
   --seg-thumb: #ffffff;
   --glass: rgba(255, 255, 255, 0.66);
   --glass-float: rgba(255, 255, 255, 0.54);
@@ -60,7 +58,7 @@
 
   --radius-xs: 8px;
   --radius-sm: 12px;
-  --radius: 18px;
+  --radius: 15px;
   --radius-lg: 24px;
   --shadow-1: 0 1px 2px rgba(20, 24, 45, 0.04), 0 1px 1px rgba(20, 24, 45, 0.03);
   --card-hi: transparent;
@@ -83,8 +81,6 @@
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --bg: #0b0d14;
-    --bg-grad: radial-gradient(1000px 500px at 0% -10%, rgba(99, 91, 255, 0.14) 0%, transparent 60%),
-               radial-gradient(800px 500px at 110% 0%, rgba(16, 185, 129, 0.08) 0%, transparent 55%);
     --surface-1: #151824;
     --surface-2: #1b1f2e;
     --surface-3: #242a3b;
@@ -142,8 +138,6 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #0b0d14;
-  --bg-grad: radial-gradient(1000px 500px at 0% -10%, rgba(99, 91, 255, 0.14) 0%, transparent 60%),
-             radial-gradient(800px 500px at 110% 0%, rgba(16, 185, 129, 0.08) 0%, transparent 55%);
   --surface-1: #151824;
   --surface-2: #1b1f2e;
   --surface-3: #242a3b;

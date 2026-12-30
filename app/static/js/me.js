@@ -18,38 +18,46 @@ export function mePage() {
   const u = state.user;
   const el = view();
   el.innerHTML = String(html`
-    <div class="card me-hero">${avatar(u, "lg")}<div class="grow"><h2>${u.name}</h2><div class="muted small">@${u.username} · ${u.is_admin ? "管理员" : "成员"}</div></div>
-      <button class="btn btn-sm" id="me-edit">${raw(icon("edit", 16))}编辑</button></div>
+    <div class="settings-layout">
+      <section>
+        <div class="card me-hero">${avatar(u, "lg")}<div class="grow"><h2>${u.name}</h2><div class="muted small">@${u.username} · ${u.is_admin ? "管理员" : "成员"}</div></div>
+          <button class="btn btn-sm" id="me-edit">${raw(icon("edit", 16))}编辑</button></div>
 
-    <div class="section-title"><span>显示</span></div>
-    <div class="card">
-      <div class="field"><label>主题</label><div class="segmented" id="theme-seg">${[["auto", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([k, l]) => html`<button data-v="${k}" class="${pref("theme", "auto") === k ? "on" : ""}">${l}</button>`)}</div></div>
-      ${switchRow("place_top", "记账时自动选中最常去的地点", pref("place_default", "none") === "top", "关闭则默认选「不记录地点」")}
-      ${switchRow("show_history", "首页显示「提车至今」卡片", !pref("hide_history", false))}
-    </div>
+        <div class="section-title"><span>显示</span></div>
+        <div class="card">
+          <div class="field"><label>主题</label><div class="segmented" id="theme-seg">${[["auto", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([k, l]) => html`<button data-v="${k}" class="${pref("theme", "auto") === k ? "on" : ""}">${l}</button>`)}</div></div>
+          ${switchRow("place_top", "记账时自动选中最常去的地点", pref("place_default", "none") === "top", "关闭则默认选「不记录地点」")}
+          ${switchRow("show_history", "首页显示「提车至今」卡片", !pref("hide_history", false))}
+        </div>
 
-    <div class="section-title"><span>车辆与数据</span></div>
-    <div class="card flush list">
-      ${state.vehicles.map((v) => html`<button class="list-item" data-vid="${v.id}"><span class="ico sm" style="background:${v.color};color:#fff">${raw(icon("car", 16))}</span><span class="grow">${v.name}<div class="tiny muted">${v.member_count} 人共享${v.is_archived ? " · 已归档" : ""}</div></span>${raw(icon("right", 16))}</button>`)}
-      <a class="list-item" data-link href="/vehicles/new"><span class="ico sm brand">${raw(icon("plus", 16))}</span><span class="grow">添加车辆</span>${raw(icon("right", 16))}</a>
-      <a class="list-item" data-link href="/me/join"><span class="ico sm brand">${raw(icon("key", 16))}</span><span class="grow">用邀请码加入车辆</span>${raw(icon("right", 16))}</a>
-      <a class="list-item" data-link href="/me/places"><span class="ico sm">${raw(icon("pin", 16))}</span><span class="grow">常用地点与电价</span>${raw(icon("right", 16))}</a>
-      <button class="list-item" id="me-outbox"><span class="ico sm">${raw(icon("clock", 16))}</span><span class="grow">本机待同步记录</span>${raw(icon("right", 16))}</button>
-      <a class="list-item" data-link href="/me/data"><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">导入导出 · 回收站</span>${raw(icon("right", 16))}</a>
-    </div>
+      </section>
+      <section>
+        <div class="section-title"><span>车辆与数据</span></div>
+        <div class="card flush list">
+          ${state.vehicles.map((v) => html`<button class="list-item" data-vid="${v.id}"><span class="ico sm" style="background:${v.color};color:#fff">${raw(icon("car", 16))}</span><span class="grow">${v.name}<div class="tiny muted">${v.member_count} 人共享${v.is_archived ? " · 已归档" : ""}</div></span>${raw(icon("right", 16))}</button>`)}
+          <a class="list-item" data-link href="/vehicles/new"><span class="ico sm brand">${raw(icon("plus", 16))}</span><span class="grow">添加车辆</span>${raw(icon("right", 16))}</a>
+          <a class="list-item" data-link href="/me/join"><span class="ico sm brand">${raw(icon("key", 16))}</span><span class="grow">用邀请码加入车辆</span>${raw(icon("right", 16))}</a>
+          <a class="list-item" data-link href="/me/places"><span class="ico sm">${raw(icon("pin", 16))}</span><span class="grow">常用地点与电价</span>${raw(icon("right", 16))}</a>
+          <button class="list-item" id="me-outbox"><span class="ico sm">${raw(icon("clock", 16))}</span><span class="grow">本机待同步记录</span>${raw(icon("right", 16))}</button>
+          <a class="list-item" data-link href="/me/data"><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">导入导出 · 回收站</span>${raw(icon("right", 16))}</a>
+        </div>
 
-    <div class="section-title"><span>账号</span></div>
-    <div class="card flush list">
-      <button class="list-item" id="me-pwd"><span class="ico sm">${raw(icon("key", 16))}</span><span class="grow">修改密码</span>${raw(icon("right", 16))}</button>
-      ${u.is_admin ? html`<a class="list-item" data-link href="/admin"><span class="ico sm brand">${raw(icon("shield", 16))}</span><span class="grow">管理后台</span>${raw(icon("right", 16))}</a>` : ""}
-      <button class="list-item" id="me-logout"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出登录</span></button>
-      <button class="list-item" id="me-logout-all"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出所有设备</span></button>
-    </div>
-    <div class="section-title"><span>应用</span></div>
-    <details class="card flush list-fold" id="pwa-info">
-      <summary class="list-item"><span class="ico sm">${raw(icon("info", 16))}</span><span class="grow">主屏与离线</span>${raw(icon("down", 16))}</summary>
-      <div class="list-fold-body"><p class="small" data-pwa-ready role="status"></p><p class="tiny muted" data-pwa-install></p></div>
-    </details>`);
+      </section>
+      <section>
+        <div class="section-title"><span>账号</span></div>
+        <div class="card flush list">
+          <button class="list-item" id="me-pwd"><span class="ico sm">${raw(icon("key", 16))}</span><span class="grow">修改密码</span>${raw(icon("right", 16))}</button>
+          ${u.is_admin ? html`<a class="list-item" data-link href="/admin"><span class="ico sm brand">${raw(icon("shield", 16))}</span><span class="grow">管理后台</span>${raw(icon("right", 16))}</a>` : ""}
+          <button class="list-item" id="me-logout"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出登录</span></button>
+          <button class="list-item" id="me-logout-all"><span class="ico sm danger">${raw(icon("logout", 16))}</span><span class="grow danger-c">退出所有设备</span></button>
+        </div>
+        <div class="section-title"><span>应用</span></div>
+        <details class="card flush list-fold" id="pwa-info">
+          <summary class="list-item"><span class="ico sm">${raw(icon("info", 16))}</span><span class="grow">主屏与离线</span>${raw(icon("down", 16))}</summary>
+          <div class="list-fold-body"><p class="small" data-pwa-ready role="status"></p><p class="tiny muted" data-pwa-install></p></div>
+        </details>
+      </section>
+    </div>`);
   bindSegmented($("#theme-seg", el), (t) => {
     savePref("theme", t);
     applyTheme(t);
@@ -351,16 +359,20 @@ export async function dataPage() {
   const el = view();
   if (!v) return navigate("/");
   el.innerHTML = String(html`
-    <div class="section-title"><span>导出「${v.name}」</span></div>
-    <div class="card flush list">
-      <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">记录 CSV<div class="tiny muted">加油、充电、快照，Excel 可直接打开</div></span></a>
-      <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=expenses_csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">费用 CSV</span></a>
-      <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=json" download><span class="ico sm brand">${raw(icon("download", 16))}</span><span class="grow">单车 JSON<div class="tiny muted">记录、署名、费用、汇总、提醒及区间标记；不替代整库备份</div></span></a>
+    <div class="data-tools">
+      <section>
+        <div class="section-title"><span>导出「${v.name}」</span></div>
+        <div class="card flush list">
+          <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">记录 CSV<div class="tiny muted">加油、充电、快照，Excel 可直接打开</div></span></a>
+          <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=expenses_csv" download><span class="ico sm">${raw(icon("download", 16))}</span><span class="grow">费用 CSV</span></a>
+          <a class="list-item" href="/api/export?vehicle_id=${v.id}&format=json" download><span class="ico sm brand">${raw(icon("download", 16))}</span><span class="grow">单车 JSON<div class="tiny muted">记录、署名、费用、汇总、提醒及区间标记；不替代整库备份</div></span></a>
+        </div>
+      </section>
+      ${v.role === "owner" && !v.is_archived ? html`<section><div class="section-title"><span>导入到「${v.name}」</span></div>
+        <div class="card stack"><p class="small muted">仅支持单车 JSON。导入后可按批撤销。</p>
+          <label class="file-drop" id="imp-drop"><span class="ico sm brand">${raw(icon("upload", 16))}</span><span class="grow" id="imp-label">点击选择备份 JSON 文件</span><input type="file" accept=".json,application/json" id="imp-file"></label>
+          <button class="btn btn-primary" id="imp-go">${raw(icon("upload", 18))}导入</button><div class="form-error"></div></div></section>` : ""}
     </div>
-    ${v.role === "owner" && !v.is_archived ? html`<div class="section-title"><span>导入到「${v.name}」</span></div>
-      <div class="card stack"><p class="small muted">仅支持单车 JSON。导入后可按批撤销。</p>
-        <label class="file-drop" id="imp-drop"><span class="ico sm brand">${raw(icon("upload", 16))}</span><span class="grow" id="imp-label">点击选择备份 JSON 文件</span><input type="file" accept=".json,application/json" id="imp-file"></label>
-        <button class="btn btn-primary" id="imp-go">${raw(icon("upload", 18))}导入</button><div class="form-error"></div></div>` : ""}
     ${v.role === "owner" ? html`<section class="stack" data-import-receipts aria-label="导入批次"></section>` : ""}
     <div class="section-title"><span>回收站</span><span class="tiny">保留 30 天</span></div>
     <div id="trash">${skeleton(2, 56)}</div>`);

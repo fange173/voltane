@@ -437,7 +437,7 @@ export async function openQuickAdd() {
   tiles.push(["snapshot", "snapshot", "状态快照", snapshotHint]);
   tiles.push(["expense", "expense", "记费用", "保险、保养、停车等"]);
   sheet({
-    title: "记一笔",
+    title: "记一笔", subtitle: v.name,
     render(body, ctx) {
       body.innerHTML = `<div class="action-grid">${tiles
         .map(([k, tone, label, sub]) => `<button class="action-tile" data-k="${k}">

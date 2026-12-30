@@ -725,21 +725,27 @@ function summarySheet(v, s = null) {
       const account = state.user;
       const headers = {"X-Voltane-Account": String(account.id)};
       body.innerHTML = String(html`<div class="stack">
-        <div class="field"><label>填写方式</label><div class="segmented" id="s-mode"><button data-v="extra" class="${!s || s.mode === "extra" ? "on" : ""}">仅漏记部分</button><button data-v="total" class="${s?.mode === "total" ? "on" : ""}">整张账单</button></div></div>
-        <p class="small muted" data-mode-note ${s?.mode === "total" ? "" : "hidden"}>整账会扣除已记部分。</p>
-        <div class="grid-2"><div class="field"><label>开始日期</label><input class="input" type="date" name="start_date" value="${s?.start_date || ""}"></div>
-          <div class="field"><label>结束日期</label><input class="input" type="date" name="end_date" value="${s?.end_date || todayISO()}"></div></div>
-        <div class="grid-2"><div class="field"><label>期初里程（选填）</label><input class="input num" name="start_odometer_km" inputmode="decimal" value="${s?.start_odometer_km ?? ""}"></div>
-          <div class="field"><label>期末里程（选填）</label><input class="input num" name="end_odometer_km" inputmode="decimal" value="${s?.end_odometer_km ?? ""}"></div></div>
-        ${v.has_fuel ? html`<div class="grid-3"><div class="field"><label>加油升数</label><input class="input num" name="fuel_liters" inputmode="decimal" value="${s?.fuel_liters ?? ""}"></div>
-          <div class="field"><label>加油金额</label><input class="input num" name="fuel_yuan" inputmode="decimal" value="${s?.fuel_cents != null ? s.fuel_cents / 100 : ""}"></div>
-          <div class="field"><label>平均油价</label><input class="input num" name="fuel_price" inputmode="decimal" value="${s?.fuel_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
-        ${v.has_elec ? html`<div class="grid-3"><div class="field"><label>充电度数</label><input class="input num" name="elec_kwh" inputmode="decimal" value="${s?.elec_kwh ?? ""}"></div>
-          <div class="field"><label>充电金额</label><input class="input num" name="elec_yuan" inputmode="decimal" value="${s?.elec_cents != null ? s.elec_cents / 100 : ""}"></div>
-          <div class="field"><label>平均电价</label><input class="input num" name="elec_price" inputmode="decimal" value="${s?.elec_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
-        ${s?.diff ? html`<details class="audit-fold"><summary>核对补差明细</summary><div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>购入量补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}
-          ${s.diff.inventory ? html`<br>库存模型补差：${v.has_fuel ? num(s.diff.inventory.fuel_l ?? 0) + "L " : ""}${v.has_elec ? num(s.diff.inventory.elec_kwh ?? 0) + "kWh" : ""}（已扣表显推算量）` : ""}</div></details>` : ""}
-        <div class="field"><label>备注</label><input class="input" name="note" value="${s?.note || ""}" maxlength="200"></div>
+        <div class="sheet-columns">
+          <section class="stack"><h3>账期与里程</h3>
+            <div class="field"><label>填写方式</label><div class="segmented" id="s-mode"><button data-v="extra" class="${!s || s.mode === "extra" ? "on" : ""}">仅漏记部分</button><button data-v="total" class="${s?.mode === "total" ? "on" : ""}">整张账单</button></div></div>
+            <p class="small muted" data-mode-note ${s?.mode === "total" ? "" : "hidden"}>整账会扣除已记部分。</p>
+            <div class="grid-2"><div class="field"><label>开始日期</label><input class="input" type="date" name="start_date" value="${s?.start_date || ""}"></div>
+              <div class="field"><label>结束日期</label><input class="input" type="date" name="end_date" value="${s?.end_date || todayISO()}"></div></div>
+            <div class="grid-2"><div class="field"><label>期初里程（选填）</label><input class="input num" name="start_odometer_km" inputmode="decimal" value="${s?.start_odometer_km ?? ""}"></div>
+              <div class="field"><label>期末里程（选填）</label><input class="input num" name="end_odometer_km" inputmode="decimal" value="${s?.end_odometer_km ?? ""}"></div></div>
+          </section>
+          <section class="stack"><h3>补能明细</h3>
+            ${v.has_fuel ? html`<div class="grid-3"><div class="field"><label>加油升数</label><input class="input num" name="fuel_liters" inputmode="decimal" value="${s?.fuel_liters ?? ""}"></div>
+              <div class="field"><label>加油金额</label><input class="input num" name="fuel_yuan" inputmode="decimal" value="${s?.fuel_cents != null ? s.fuel_cents / 100 : ""}"></div>
+              <div class="field"><label>平均油价</label><input class="input num" name="fuel_price" inputmode="decimal" value="${s?.fuel_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
+            ${v.has_elec ? html`<div class="grid-3"><div class="field"><label>充电度数</label><input class="input num" name="elec_kwh" inputmode="decimal" value="${s?.elec_kwh ?? ""}"></div>
+              <div class="field"><label>充电金额</label><input class="input num" name="elec_yuan" inputmode="decimal" value="${s?.elec_cents != null ? s.elec_cents / 100 : ""}"></div>
+              <div class="field"><label>平均电价</label><input class="input num" name="elec_price" inputmode="decimal" value="${s?.elec_price ?? ""}" placeholder="只填金额时用"></div></div>` : ""}
+            ${s?.diff ? html`<details class="audit-fold"><summary>核对补差明细</summary><div class="formula">同期已逐条记录：${v.has_fuel ? `加油 ${num(s.diff.recorded_fuel_l)}L ` : ""}${v.has_elec ? `充电 ${num(s.diff.recorded_elec_kwh)}kWh` : ""}<br>购入量补差：${v.has_fuel ? `${num(s.diff.fuel_l ?? 0)}L ` : ""}${v.has_elec ? `${num(s.diff.elec_kwh ?? 0)}kWh` : ""}
+              ${s.diff.inventory ? html`<br>库存模型补差：${v.has_fuel ? num(s.diff.inventory.fuel_l ?? 0) + "L " : ""}${v.has_elec ? num(s.diff.inventory.elec_kwh ?? 0) + "kWh" : ""}（已扣表显推算量）` : ""}</div></details>` : ""}
+            <div class="field"><label>备注</label><input class="input" name="note" value="${s?.note || ""}" maxlength="200"></div>
+          </section>
+        </div>
         <div class="form-error"></div></div>`);
       const getMode = bindSegmented($("#s-mode", body), mode => { $("[data-mode-note]", body).hidden = mode !== "total"; });
       const btns = [`<button class="btn btn-primary grow" data-ok>${icon("check", 18)}保存</button>`];
@@ -800,32 +806,39 @@ function editVehicle(v) {
     render(body, ctx) {
       const c = v.calc_settings || {};
       body.innerHTML = String(html`<form class="stack" novalidate>
-        <div class="grid-2"><div class="field"><label>车名</label><input class="input" name="name" value="${v.name}" maxlength="32"></div>
-          <div class="field"><label>车牌</label><input class="input" name="plate" value="${v.plate}" maxlength="16"></div></div>
-        <div class="field"><label>品牌型号</label><input class="input" name="model" value="${v.model}" maxlength="32"></div>
-        <div class="field"><label>颜色</label><div class="swatches">${COLORS.map((col) => html`<button type="button" class="swatch ${v.color === col ? "on" : ""}" data-color="${col}" style="background:${col}"></button>`)}</div></div>
-        <div class="grid-2">
-          ${v.has_fuel ? html`<div class="field"><label>油箱容积</label><div class="input-wrap"><input class="input num" name="tank_capacity_l" inputmode="decimal" value="${v.tank_capacity_l ?? ""}"><span class="unit">L</span></div></div>` : ""}
-          ${v.has_elec ? html`<div class="field"><label>电池可用容量</label><div class="input-wrap"><input class="input num" name="battery_usable_kwh" inputmode="decimal" value="${v.battery_usable_kwh ?? ""}"><span class="unit">kWh</span></div></div>` : ""}
-          ${v.has_elec ? html`<div class="field"><label>充电上限</label><div class="input-wrap"><input class="input num" name="charge_limit_pct" inputmode="numeric" value="${v.charge_limit_pct}"><span class="unit">%</span></div></div>` : ""}
-          ${v.has_fuel ? html`<div class="field"><label>默认标号</label><select class="input" name="default_fuel_grade">${FUEL_GRADES.map((g) => html`<option value="${g}" ${v.default_fuel_grade === g ? "selected" : ""}>${gradeLabel(g)}</option>`)}</select></div>` : ""}
-          ${v.has_elec ? html`<div class="field"><label>常用充电方式</label><select class="input" name="default_charge_type">${Object.entries(CHARGE_LABEL).map(([k, l]) => html`<option value="${k}" ${v.default_charge_type === k ? "selected" : ""}>${l}</option>`)}</select></div>` : ""}
-          ${v.has_fuel ? html`<div class="field"><label>油表显示方式</label><select class="input" name="fuel_gauge_mode">${[["pct", "百分比"], ["bars", "格数"], ["liters", "升"]].map(([k, l]) => html`<option value="${k}" ${v.fuel_gauge_mode === k ? "selected" : ""}>${l}</option>`)}</select></div>
-            <div class="field"><label>油表总格数</label><input class="input num" name="fuel_gauge_bars" inputmode="numeric" value="${v.fuel_gauge_bars ?? ""}" placeholder="格数显示时填"></div>` : ""}
-          <div class="field"><label>记录习惯</label><select class="input" name="record_style"><option value="detailed" ${v.record_style === "detailed" ? "selected" : ""}>精细</option><option value="simple" ${v.record_style === "simple" ? "selected" : ""}>简单</option></select></div>
-
+        <div class="sheet-columns">
+          <section class="stack"><h3>基本参数</h3>
+            <div class="grid-2"><div class="field"><label>车名</label><input class="input" name="name" value="${v.name}" maxlength="32"></div>
+              <div class="field"><label>车牌</label><input class="input" name="plate" value="${v.plate}" maxlength="16"></div></div>
+            <div class="field"><label>品牌型号</label><input class="input" name="model" value="${v.model}" maxlength="32"></div>
+            <div class="field"><label>颜色</label><div class="swatches">${COLORS.map((col) => html`<button type="button" class="swatch ${v.color === col ? "on" : ""}" data-color="${col}" style="background:${col}"></button>`)}</div></div>
+            <div class="grid-2">
+              ${v.has_fuel ? html`<div class="field"><label>油箱容积</label><div class="input-wrap"><input class="input num" name="tank_capacity_l" inputmode="decimal" value="${v.tank_capacity_l ?? ""}"><span class="unit">L</span></div></div>` : ""}
+              ${v.has_elec ? html`<div class="field"><label>电池可用容量</label><div class="input-wrap"><input class="input num" name="battery_usable_kwh" inputmode="decimal" value="${v.battery_usable_kwh ?? ""}"><span class="unit">kWh</span></div></div>` : ""}
+            </div>
+          </section>
+          <section class="stack"><h3>记录与计算</h3>
+            <div class="grid-2">
+              ${v.has_elec ? html`<div class="field"><label>充电上限</label><div class="input-wrap"><input class="input num" name="charge_limit_pct" inputmode="numeric" value="${v.charge_limit_pct}"><span class="unit">%</span></div></div>` : ""}
+              ${v.has_fuel ? html`<div class="field"><label>默认标号</label><select class="input" name="default_fuel_grade">${FUEL_GRADES.map((g) => html`<option value="${g}" ${v.default_fuel_grade === g ? "selected" : ""}>${gradeLabel(g)}</option>`)}</select></div>` : ""}
+              ${v.has_elec ? html`<div class="field"><label>常用充电方式</label><select class="input" name="default_charge_type">${Object.entries(CHARGE_LABEL).map(([k, l]) => html`<option value="${k}" ${v.default_charge_type === k ? "selected" : ""}>${l}</option>`)}</select></div>` : ""}
+              ${v.has_fuel ? html`<div class="field"><label>油表显示方式</label><select class="input" name="fuel_gauge_mode">${[["pct", "百分比"], ["bars", "格数"], ["liters", "升"]].map(([k, l]) => html`<option value="${k}" ${v.fuel_gauge_mode === k ? "selected" : ""}>${l}</option>`)}</select></div>
+                <div class="field"><label>油表总格数</label><input class="input num" name="fuel_gauge_bars" inputmode="numeric" value="${v.fuel_gauge_bars ?? ""}" placeholder="格数显示时填"></div>` : ""}
+              <div class="field"><label>记录习惯</label><select class="input" name="record_style"><option value="detailed" ${v.record_style === "detailed" ? "selected" : ""}>精细</option><option value="simple" ${v.record_style === "simple" ? "selected" : ""}>简单</option></select></div>
+            </div>
+            <details class="more"><summary>${raw(icon("down", 16))}提车信息（可选）</summary><div class="stack">
+              <p class="tiny muted">填提车日期和里程可算「提车至今」，可留空或日后补填。</p>
+              <div class="grid-2"><div class="field"><label>提车日期</label><input class="input" type="date" name="delivery_date" value="${v.delivery_date || ""}" max="${todayISO()}"></div>
+                <div class="field"><label>提车里程</label><div class="input-wrap"><input class="input num" name="delivery_odo" inputmode="numeric" value="${v.delivery_date && v.initial_odometer_km != null ? v.initial_odometer_km : ""}" placeholder="新车一般 0–50"><span class="unit">km</span></div></div></div>
+            </div></details>
+            <details class="more"><summary>${raw(icon("down", 16))}计算设置</summary><div class="stack">
+              <div class="grid-2"><div class="field"><label>最短单独计算里程</label><div class="input-wrap"><input class="input num" name="min_segment_km" value="${c.min_segment_km ?? 30}"><span class="unit">km</span></div><span class="hint">间隔短于此里程时自动合并到下一段，减少短途误差</span></div>
+                <div class="field"><label>电能折算系数</label><div class="input-wrap"><input class="input num" name="kwh_per_l" value="${c.kwh_per_l ?? 8.9}"><span class="unit">kWh/L</span></div><span class="hint">算等效油耗用</span></div></div>
+              ${v.has_fuel ? html`<div class="field"><label>油表读数误差</label><div class="input-wrap"><input class="input num" name="gauge_err_pct" value="${c.gauge_err_pct ?? 5}"><span class="unit">%</span></div><span class="hint">车机能精确到 1% 的可以填 2</span></div>
+                ${switchRow("allow_gauge_anchor", "未加满时允许用油表读数估算油耗", c.allow_gauge_anchor ?? true)}` : ""}
+            </div></details>
+          </section>
         </div>
-        <details class="more"><summary>${raw(icon("down", 16))}提车信息（可选）</summary><div class="stack">
-          <p class="tiny muted">填提车日期和里程可算「提车至今」，可留空或日后补填。</p>
-          <div class="grid-2"><div class="field"><label>提车日期</label><input class="input" type="date" name="delivery_date" value="${v.delivery_date || ""}" max="${todayISO()}"></div>
-            <div class="field"><label>提车里程</label><div class="input-wrap"><input class="input num" name="delivery_odo" inputmode="numeric" value="${v.delivery_date && v.initial_odometer_km != null ? v.initial_odometer_km : ""}" placeholder="新车一般 0–50"><span class="unit">km</span></div></div></div>
-        </div></details>
-        <details class="more"><summary>${raw(icon("down", 16))}计算设置</summary><div class="stack">
-          <div class="grid-2"><div class="field"><label>最短单独计算里程</label><div class="input-wrap"><input class="input num" name="min_segment_km" value="${c.min_segment_km ?? 30}"><span class="unit">km</span></div><span class="hint">间隔短于此里程时自动合并到下一段，减少短途误差</span></div>
-            <div class="field"><label>电能折算系数</label><div class="input-wrap"><input class="input num" name="kwh_per_l" value="${c.kwh_per_l ?? 8.9}"><span class="unit">kWh/L</span></div><span class="hint">算等效油耗用</span></div></div>
-          ${v.has_fuel ? html`<div class="field"><label>油表读数误差</label><div class="input-wrap"><input class="input num" name="gauge_err_pct" value="${c.gauge_err_pct ?? 5}"><span class="unit">%</span></div><span class="hint">车机能精确到 1% 的可以填 2</span></div>
-            ${switchRow("allow_gauge_anchor", "未加满时允许用油表读数估算油耗", c.allow_gauge_anchor ?? true)}` : ""}
-        </div></details>
         <div class="form-error"></div></form>`);
       let color = v.color;
       body.addEventListener("click", (e) => {

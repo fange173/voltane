@@ -45,7 +45,7 @@ function syncSheetFocus() {
  * 打开底部抽屉（≥768 为居中弹窗）。
  * render(body, ctx) 负责填充内容；ctx.close() 关闭；返回 Promise，关闭时 resolve(result)。
  */
-export function sheet({ title = "", render, foot = null, wide = false, onClose } = {}) {
+export function sheet({ title = "", subtitle = "", render, foot = null, wide = false, onClose } = {}) {
   return new Promise((resolve) => {
     const opener = document.activeElement;
     const heading = "sheet-heading-" + (++sheetId);
@@ -56,6 +56,7 @@ export function sheet({ title = "", render, foot = null, wide = false, onClose }
       <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="${heading}" tabindex="-1" style="${wide ? "max-width:760px" : ""}">
         <div class="sheet-grip"></div>
         <div class="sheet-head"><h2 id="${heading}">${esc(title || "操作")}</h2>
+          ${subtitle ? `<span class="sheet-context ellipsis">${esc(subtitle)}</span>` : ""}
           <button class="icon-btn sheet-x" aria-label="关闭">${icon("x")}</button></div>
         <div class="sheet-body"></div>
         <div class="sheet-foot hidden"></div>

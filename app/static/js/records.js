@@ -183,7 +183,9 @@ export async function recordsPage({ query: routeQuery, started = performance.now
     if (groups.has(m)) return groups.get(m);
     const section = document.createElement("section");
     section.className = "month-group";
-    section.innerHTML = '<div class="month-head"><b></b><span></span></div><div class="card flush list"></div>';
+    section.innerHTML = `<div class="month-head"><b></b><span></span>
+      <div class="ledger-columns"><div>记录</div><div>时间</div><div>里程与详情</div><div>能耗与记录人</div><div>金额</div></div>
+    </div><div class="card flush list"></div>`;
     section.querySelector("b").textContent = m.replace("-", " 年 ") + " 月";
     // A pending entry may predate the entire next server page.
     const after = [...groups.keys()].filter(key => key < m).sort().at(-1);
@@ -348,6 +350,7 @@ export async function openDetail(type, id, { focusSegment = null } = {}) {
   const v = state.vehicles.find((x) => x.id === d.vehicle_id);
   if (!v) return;
   sheet({
+    subtitle: v.name,
     title: type === "expense" ? "费用详情" : d.kind === "fuel" ? "加油详情" : d.kind === "charge" ? "充电详情" : "快照详情",
     render(body, ctx) {
       body.innerHTML = String(detailHtml(d, v, focusSegment));
@@ -390,8 +393,10 @@ export async function openDetail(type, id, { focusSegment = null } = {}) {
 export function detailHtml(d, v, focusSegment = null) {
   const cents = d.amount_cents;
   const kv = [];
+  const extra = [];
   const balance = [];
   const add = (k, val) => val != null && val !== "" && kv.push([k, val]);
+  const addExtra = (k, val) => val != null && val !== "" && extra.push([k, val]);
   add("时间", fmtDate(d.occurred_at, { time: true, year: true, week: true }));
   if (d.odometer_km != null) add("里程", (d.odometer_estimated ? "估算 " : "") + km(d.odometer_km) + " km");
   else if (d.type !== "expense") add("里程", "未填（按前后记录推算）");
@@ -409,9 +414,9 @@ export function detailHtml(d, v, focusSegment = null) {
       add("加油量", d.fuel_liters != null ? num(d.fuel_liters) + " L" + (d.estimated_fields?.includes("fuel_l") ? "（推算）" : "") : null);
       add("单价", d.fuel_unit_price != null ? fixed(d.fuel_unit_price) + " 元/L" : null);
       add("加满", d.fuel_is_full ? "是" : "否");
-      add("加油前油量", fuelLevelText(d.fuel_level_before_pct, v) || null);
-      add("加油后油量", fuelLevelText(d.fuel_level_after_pct, v) || null);
-      add("当前电量", d.soc_before_pct != null ? num(d.soc_before_pct, 0) + "%" : null);
+      addExtra("加油前油量", fuelLevelText(d.fuel_level_before_pct, v) || null);
+      addExtra("加油后油量", fuelLevelText(d.fuel_level_after_pct, v) || null);
+      addExtra("当前电量", d.soc_before_pct != null ? num(d.soc_before_pct, 0) + "%" : null);
     }
     if (d.kind === "charge") {
       add("方式", chargeLabel(d.charge_type));
@@ -423,9 +428,9 @@ export function detailHtml(d, v, focusSegment = null) {
         if (b.difference != null) balance.push(["桩表 − SOC 折算", `${num(b.difference)} kWh（对账差额，不等同于充电损耗）`]);
       }
       add("单价", d.charge_unit_price != null ? fixed(d.charge_unit_price, 3) + " 元/度" : null);
-      add("时长", d.charge_minutes != null ? Math.floor(d.charge_minutes / 60) + "小时" + (d.charge_minutes % 60) + "分" : null);
-      if (d.energy_fee_cents != null) add("电费 / 服务费", `${money(d.energy_fee_cents)} / ${money(d.service_fee_cents)}`);
-      add("当前油量", fuelLevelText(d.fuel_level_before_pct, v) || null);
+      addExtra("时长", d.charge_minutes != null ? Math.floor(d.charge_minutes / 60) + "小时" + (d.charge_minutes % 60) + "分" : null);
+      if (d.energy_fee_cents != null) addExtra("电费 / 服务费", `${money(d.energy_fee_cents)} / ${money(d.service_fee_cents)}`);
+      addExtra("当前油量", fuelLevelText(d.fuel_level_before_pct, v) || null);
     }
     if (d.kind === "snapshot") {
       add("标签", SNAPSHOT_TAGS[d.snapshot_tag]);
@@ -436,7 +441,7 @@ export function detailHtml(d, v, focusSegment = null) {
     add("地点", d.place_name);
     if (d.missed_before) add("漏记", "上次补能没记");
   }
-  add("备注", d.note);
+  addExtra("备注", d.note);
   const who = d.created_by ? html`${avatar(d.created_by, "sm")} ${d.created_by.name} 记录${d.updated_by && d.updated_by.id !== d.created_by.id ? html` · ${d.updated_by.name} 修改过` : ""}` : "";
   const rawSegs = d.segments || [];
   const selected = focusSegment && rawSegs.find((s) =>
@@ -444,17 +449,19 @@ export function detailHtml(d, v, focusSegment = null) {
   const segments = focusSegment ? (selected ? [selected] : []) : dedupeSegments(rawSegs);
   // 先给票据事实（时间、数量、单价、金额），再给由它推出的分段能耗；进段看算式是第二层。
   const rows = items => items.map(([k, val]) => html`<div class="kv"><span>${k}</span><span>${val}</span></div>`);
-  const receipt = html`<div class="card" style="margin-top:12px">${rows(kv)}
+  const compact = window.matchMedia?.("(max-width: 767px)").matches;
+  const showExtra = !compact || !segments.length;
+  const receipt = html`<div class="card receipt">${rows(kv)}
+    ${showExtra ? rows(extra) : extra.length ? html`<details class="audit-fold"><summary>补充信息</summary>${rows(extra)}</details>` : ""}
     ${balance.length ? html`<details class="audit-fold"><summary>电量对账</summary>${rows(balance)}</details>` : ""}
   </div>`;
+  const energy = segments.length ? html`<div class="detail-segments">${segments.map(s => segmentCard(s, d, v, { focused: s === selected }))}</div>` : "";
   return html`
     <div class="detail-hero">${itemIcon(d)}<div class="grow"><div class="detail-title">${itemTitle(d)}</div>
       <div class="tiny muted row">${who}</div></div>
       ${cents != null ? html`<div class="detail-amount num">${money(cents)}</div>` : ""}</div>
     ${focusSegment && !selected ? html`<div class="callout warn" style="margin-top:12px">${raw(icon("warning", 18))}<span>所选分段已变化，请刷新能耗列表后重新选择。</span></div>` : ""}
-    ${focusSegment
-      ? html`${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}${receipt}`
-      : html`${receipt}${segments.map((s) => segmentCard(s, d, v, { focused: s === selected }))}`}`;
+    <div class="detail-panels">${focusSegment ? [energy, receipt] : [receipt, energy]}</div>`;
 }
 
 /** 综合段和同区间的油段重复时只显示综合段，并过滤掉无意义的 0 耗电静置段。 */

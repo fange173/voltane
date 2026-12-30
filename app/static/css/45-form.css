@@ -1,4 +1,5 @@
 /* 45-form.css — 记录表单：电量滑杆、油表格子、地点、费用分类、更多 */
+.kind-seg { margin-bottom: 14px; }
 .rec-form {
   gap: 16px;
 }
@@ -316,3 +317,107 @@ details.more .input {
 .conflict-panel textarea { width:100%; }
 .conflict-panel dl { margin:8px 0; }
 .conflict-panel dd { margin:2px 0 6px; overflow-wrap:anywhere; }
+
+.entry-group, .entry-state { display: contents; }
+.entry-group [data-grade], .entry-group [data-snap] { flex-wrap: wrap; }
+.entry-group .level-field > label { flex-wrap: wrap; }
+@media (max-width: 480px) {
+  .entry-group .more .grid-2:has(.level-field) { grid-template-columns: minmax(0, 1fr); }
+}
+
+.entry-group h3 { display: none; }
+@media (min-width: 960px) {
+  .sheet:has(.rec-form) { max-width: 1000px; }
+  .sheet:has(.rec-form[data-kind="snapshot"]) { max-width: 880px; }
+  .rec-form {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px 0;
+    align-items: start;
+  }
+  .rec-form > :not(.entry-group) { grid-column: 1 / -1; }
+  .entry-group {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-right: 22px;
+  }
+  .entry-group + .entry-group {
+    padding: 0 0 0 22px;
+    border-left: 1px solid var(--line);
+    align-self: stretch;
+  }
+  .entry-group h3 {
+    display: block;
+    font-size: 15px;
+    margin: 0;
+  }
+  .entry-group .chips { flex-wrap: wrap; overflow: visible; }
+  .entry-group :is(.grid-2, .grid-3) > * { min-width: 0; }
+  .entry-group .soc-pair .lv-num { width: 78px; }
+  .entry-group .soc-pair .lv-hint { margin-left: 0; }
+  .rec-form:is([data-kind="charge"], [data-kind="fuel"]):has(.more[open]) .entry-group + .entry-group { display: contents; }
+  .rec-form:is([data-kind="charge"], [data-kind="fuel"]):has(.more[open]) .entry-state {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    grid-column: 2;
+    grid-row: span 2;
+    min-width: 0;
+    padding-left: 22px;
+    border-left: 1px solid var(--line);
+  }
+  .rec-form:is([data-kind="charge"], [data-kind="fuel"]):has(.more[open]) .entry-state + .field { padding-right: 22px; }
+  .rec-form .more .input { min-height: 40px; padding-block: 7px; }
+  .rec-form .more > .stack { gap: 8px; }
+  .entry-state .more > summary { min-height: 38px; }
+  .entry-state .more .switch { padding-block: 4px; }
+  .entry-group .big-input { min-height: 46px !important; }
+  .entry-group .time-edit { padding-inline: 12px; border-radius: 10px; background: var(--surface-2); }
+  .entry-group .time-edit[open] { padding-bottom: 12px; }
+  .entry-group .time-edit .input { background: var(--surface-1); }
+  .entry-group .amount-mode { min-height: 32px; }
+  .entry-group .switch { min-height: 40px; }
+  .entry-group .more .grid-2:has(.level-field) { grid-template-columns: minmax(0, 1fr); }
+  .rec-form[data-kind="expense"] .more { background: none; padding: 0; }
+  .rec-form[data-kind="expense"] .more .input { background: var(--surface-2); }
+  .rec-form[data-kind="expense"] .more > summary { min-height: 24px; }
+}
+
+@media (min-width: 960px) and (max-height: 820px) {
+  .sheet:has(.rec-form, .sheet-columns, .detail-panels) .sheet-head { padding-block: 8px; }
+  .sheet:has(.rec-form, .sheet-columns, .detail-panels) .sheet-body { padding-block: 14px; }
+  .sheet:has(.rec-form, .sheet-columns, .detail-panels) .sheet-foot { padding-block: 10px; }
+  .entry-group { gap: 8px; }
+  .entry-group .field { gap: 4px; }
+  .entry-group .input:not(.big-input) { min-height: 40px; padding-block: 6px; }
+}
+
+@media (max-width: 767px) {
+  .sheet:has(.rec-form) .sheet-body { padding: 8px 14px 14px; }
+  .sheet:has(.rec-form) .sheet-foot { padding: 8px 14px max(10px, var(--safe-b)); }
+  .sheet:has(.rec-form) .kind-seg { margin-bottom: 10px; }
+  .rec-form { gap: 10px; }
+  .rec-form .field { gap: 4px; }
+  .rec-form .big-input { min-height: 46px !important; }
+  .rec-form .form-error:empty { display: none; }
+  .rec-form [data-previous] { gap: 8px; }
+  .rec-form [data-same] { white-space: nowrap; }
+  .rec-form .time-edit summary { min-height: 44px; }
+  .rec-form .soc-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rec-form[data-charge-stage="start"] .soc-pair { grid-template-columns: minmax(0, 1fr); }
+  .rec-form .soc-pair label { align-content: start; min-height: 25px; }
+  .rec-form[data-charge-stage="start"] .soc-pair label { min-height: 0; }
+  .rec-form .soc-pair .level-row { gap: 8px; }
+  .rec-form .soc-pair .lv-num { width: 62px; }
+  .rec-form .soc-pair .lv-hint { margin-left: 0; font-size: 11px; }
+  .rec-form .charge-stage button { white-space: normal; min-height: 36px; height: auto; }
+  .rec-form textarea.input { min-height: 56px; }
+}
+
+@media (max-width: 350px) {
+  .rec-form .soc-pair { gap: 10px; }
+  .rec-form .soc-pair label { min-height: 34px; }
+  .rec-form .soc-pair .lv-num { width: 57px; }
+}

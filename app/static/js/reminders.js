@@ -57,10 +57,10 @@ export async function remindersPage() {
           <div class="tiny muted">${nextItem ? `最近一项：${nextItem.title}（${dueText(nextItem)}）` : "暂无生效中的提醒"}</div>
         </div>
       </div>
-      ${groups.map(([k, l]) => {
+      <div class="rem-groups">${groups.map(([k, l]) => {
       const arr = list.filter((r) => r.status === k);
-      return arr.length ? html`<div class="section-title"><span>${l}</span><span>${arr.length}</span></div><div class="rem-grid">${arr.map((r) => reminderRow(r, { card: true }))}</div>` : "";
-    })}`);
+      return arr.length ? html`<section><div class="section-title"><span>${l}</span><span>${arr.length}</span></div><div class="rem-grid">${arr.map((r) => reminderRow(r, { card: true }))}</div></section>` : "";
+    })}</div>`);
     box.onclick = (e) => {
       const b = e.target.closest("[data-rem]");
       if (b) openReminder(list.find((r) => r.id === +b.dataset.rem));
@@ -201,18 +201,24 @@ function editReminder(r, tpl = null) {
     title: isNew ? "新建提醒" : "编辑提醒",
     render(body, ctx) {
       body.innerHTML = String(html`<form class="stack" novalidate>
-        ${tpl?.hint ? html`<p class="callout small">${raw(icon("info", 16))}${tpl.hint}</p>` : ""}
-        <div class="field"><label>名称</label><input class="input" name="title" value="${base.title}" maxlength="64" placeholder="如：更换机油"></div>
-        <div class="grid-2"><div class="field"><label>到期日期</label><input class="input" type="date" name="due_date" value="${base.due_date || ""}"></div>
-          ${withKm ? html`<div class="field"><label>到期里程</label><div class="input-wrap"><input class="input num" name="due_odometer_km" inputmode="numeric" value="${base.due_odometer_km ?? ""}" placeholder="可不填"><span class="unit">km</span></div></div>` : ""}</div>
-        <div class="grid-2"><div class="field"><label>每隔几个月</label><div class="input-wrap"><input class="input num" name="interval_months" inputmode="numeric" value="${base.interval_months ?? ""}" placeholder="一次性"><span class="unit">月</span></div></div>
-          ${withKm ? html`<div class="field"><label>每隔多少公里</label><div class="input-wrap"><input class="input num" name="interval_km" inputmode="numeric" value="${base.interval_km ?? ""}" placeholder="可不填"><span class="unit">km</span></div></div>` : ""}</div>
-        <div class="grid-2"><div class="field"><label>提前几天提醒</label><div class="input-wrap"><input class="input num" name="lead_days" inputmode="numeric" value="${base.lead_days}"><span class="unit">天</span></div></div>
-          ${withKm ? html`<div class="field"><label>提前多少公里</label><div class="input-wrap"><input class="input num" name="lead_km" inputmode="numeric" value="${base.lead_km}"><span class="unit">km</span></div></div>` : ""}</div>
-        <p class="tiny muted">${withKm ? "日期与里程均填写时以先到为准。" : ""}周期可按保养手册调整。</p>
-        ${isNew && v ? switchRow("personal", "只提醒我自己（不属于这辆车）", base.personal, "如驾驶证换证") : ""}
-        ${!isNew ? switchRow("is_active", "启用", base.is_active) : ""}
-        <div class="field"><label>备注</label><input class="input" name="note" value="${base.note || ""}" maxlength="200"></div>
+        <div class="sheet-columns">
+          <section class="stack"><h3>到期与周期</h3>
+            ${tpl?.hint ? html`<p class="callout small">${raw(icon("info", 16))}${tpl.hint}</p>` : ""}
+            <div class="field"><label>名称</label><input class="input" name="title" value="${base.title}" maxlength="64" placeholder="如：更换机油"></div>
+            <div class="grid-2"><div class="field"><label>到期日期</label><input class="input" type="date" name="due_date" value="${base.due_date || ""}"></div>
+              ${withKm ? html`<div class="field"><label>到期里程</label><div class="input-wrap"><input class="input num" name="due_odometer_km" inputmode="numeric" value="${base.due_odometer_km ?? ""}" placeholder="可不填"><span class="unit">km</span></div></div>` : ""}</div>
+            <div class="grid-2"><div class="field"><label>每隔几个月</label><div class="input-wrap"><input class="input num" name="interval_months" inputmode="numeric" value="${base.interval_months ?? ""}" placeholder="一次性"><span class="unit">月</span></div></div>
+              ${withKm ? html`<div class="field"><label>每隔多少公里</label><div class="input-wrap"><input class="input num" name="interval_km" inputmode="numeric" value="${base.interval_km ?? ""}" placeholder="可不填"><span class="unit">km</span></div></div>` : ""}</div>
+          </section>
+          <section class="stack"><h3>提醒设置</h3>
+            <div class="grid-2"><div class="field"><label>提前几天提醒</label><div class="input-wrap"><input class="input num" name="lead_days" inputmode="numeric" value="${base.lead_days}"><span class="unit">天</span></div></div>
+              ${withKm ? html`<div class="field"><label>提前多少公里</label><div class="input-wrap"><input class="input num" name="lead_km" inputmode="numeric" value="${base.lead_km}"><span class="unit">km</span></div></div>` : ""}</div>
+            <p class="tiny muted">${withKm ? "日期与里程均填写时以先到为准。" : ""}周期可按保养手册调整。</p>
+            ${isNew && v ? switchRow("personal", "只提醒我自己（不属于这辆车）", base.personal, "如驾驶证换证") : ""}
+            ${!isNew ? switchRow("is_active", "启用", base.is_active) : ""}
+            <div class="field"><label>备注</label><input class="input" name="note" value="${base.note || ""}" maxlength="200"></div>
+          </section>
+        </div>
         <div class="form-error"></div></form>`);
       // 到期里程不替用户猜，只提示当前里程
       const curOdo = state.vehicles.find((x) => x.id === (r ? r.vehicle_id : v?.id))?.latest_odo;

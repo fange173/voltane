@@ -196,3 +196,48 @@ test("分段详情同时展示SOC静置观测与桩侧待确认，并公开子�
   assert.match(merged, /合并用电 15 kWh/);
   assert.doesNotMatch(merged, /合并重算差额/);
 });
+
+test("月报支出条只显示有金额的分类，缺金额时标明已知实付", async () => {
+  const { spendSplit } = await import("../app/static/js/stats.js");
+  assert.equal(spendSplit({ total_cents: 0 }), "");
+  const rep = { total_cents: 3075, fuel_cents: 0, elec_cents: 2025, other_cents: 1050, energy_cost_missing: 1 };
+  const text = String(spendSplit(rep));
+  assert.match(text, /已知实付/);
+  assert.match(text, /¥30\.75/);
+  assert.match(text, /充电 ¥20\.25/);
+  assert.match(text, /其他 ¥10\.50/);
+  assert.doesNotMatch(text, /加油/);
+  assert.match(String(spendSplit({ ...rep, energy_cost_missing: 0 })), /实付合计/);
+});
+
+test("年度记账日历按本地日期计数，保留闰日、零元和快照，截到报告日", async () => {
+  const { activityMonths } = await import("../app/static/js/year-activity.js");
+  const months = [{ month: "2024-02" }, { month: "2024-03" }];
+  const [feb, mar] = activityMonths(months, [
+    { occurred_at: "2024-02-29T23:59:00", kind: "snapshot" },
+    { occurred_at: "2024-02-29T00:00:00", type: "expense", amount_cents: 0 },
+    { occurred_at: "2024-03-02T00:00:00", kind: "charge" },
+  ], "2024-03-01");
+  assert.equal(feb.offset, 3);
+  assert.equal(feb.dates.length, 29);
+  assert.equal(feb.count, 2);
+  assert.equal(feb.active.length, 1);
+  assert.equal(mar.count, 0);
+  assert.equal(mar.dates.length, 1);
+});
+
+test("支出瀑布按分比较跨年同期，区分零元、无记录与金额未填", async () => {
+  const { waterfall } = await import("../app/static/js/year-activity.js");
+  const prev = { from: "2025-12-01", to: "2025-12-15", total_cents: 5000, fuel_cents: 4000, elec_cents: 1000, other_cents: 0 };
+  const report = { from: "2026-01-01", to: "2026-01-15", total_cents: 4501, fuel_cents: 2000, elec_cents: 1501, other_cents: 1000 };
+  const text = String(waterfall({ report, prev }));
+  for (const part of ["少支出 ¥4.99", "-¥20.00", "+¥5.01", "+¥10.00", "2025-12-01 至 12-15"]) assert.ok(text.includes(part));
+  assert.doesNotMatch(text, /NaN|Infinity/);
+  const zero = { ...report, fuel_cents: 0, elec_cents: 0, other_cents: 0, total_cents: 0 };
+  assert.match(String(waterfall({ report: zero, prev })), /缺少可对比/);
+  assert.match(String(waterfall({ report: { ...zero, elec_count: 1 }, prev })), /少支出 ¥50.00/);
+  assert.doesNotMatch(String(waterfall({ report, prev: { ...prev, energy_cost_missing: 1 } })), /少支出|wf-row/);
+  const missing = String(waterfall({ report: { ...zero, energy_cost_missing: 2 }, prev }));
+  assert.match(missing, /2笔补能金额未填/);
+  assert.doesNotMatch(missing, /¥0\.00|wf-row/);
+});

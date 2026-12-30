@@ -157,30 +157,29 @@ function render(el, v, d, reload) {
   el.innerHTML = String(html`
     ${d.in_progress.map((r) => chargingCard(r, editable))}
     <div class="home-grid">
-      <div class="home-main stack">
-        ${heroCard(v, d)}
-        <section class="period-summary stack" aria-label="本期账单"><div class="row between range-row">
-          <div class="segmented range-seg" id="range-seg">${RANGES.map(([k, l]) => html`<button data-v="${k}" class="${k === d.range.key ? "on" : ""}">${l}</button>`)}</div>
-        </div>
-        ${emptyMonth ? html`<div class="card empty-month-bar">
-            <span class="small muted">本月暂无记录</span>
-            ${hasHistoryRecords ? html`<button type="button" class="link-btn" data-switch-range="30d">查看近 30 天 ›</button>` : ""}
-          </div>`
-          : html`<div class="card period-ledger"><div class="kpi-grid">
-            ${kpi("里程", mileage == null ? "—" : km(mileage), mileage == null ? "" : "km", changeTag(mileage, prevMileage, { neutral: true, min: MIN_KM }), "road", mileage == null ? "里程数据不足" : "")}
-            <div id="home-cost-card">${costCard(p, prev)}</div>
-            ${v.has_fuel ? quantityCard(p, "fuel") : ""}
-            ${v.has_elec ? quantityCard(p, "elec") : ""}
-          </div>
-          <details class="audit-fold cost-breakdown"><summary>每公里成本</summary>
-            <div class="kpi-grid">${perKmCard(p, prev, true)}${perKmCard(p, prev, false)}</div>
-          </details></div>`}
-        </section>
-        ${pending}${reminders}
-        <div class="section-title"><span>最近记录</span><a data-link href="/records" class="link-btn">全部</a></div>
-        ${d.recent.length ? html`<div class="card flush list" id="recent">${d.recent.map((it) => itemRow(it))}</div>`
-          : html`<div class="card">${emptyState({ ico: "list", title: "还没有记录", text: editable ? "点「＋」记第一笔" : "" })}</div>`}
+      ${heroCard(v, d)}
+      <section class="period-summary stack" aria-label="本期账单"><div class="row between range-row">
+        <div class="period-heading"><strong>用车账单</strong><span class="small muted num">${fmtDate(d.range.from)} – ${fmtDate(d.range.to)}</span></div>
+        <div class="segmented range-seg" id="range-seg">${RANGES.map(([k, l]) => html`<button data-v="${k}" class="${k === d.range.key ? "on" : ""}">${l}</button>`)}</div>
       </div>
+      ${emptyMonth ? html`<div class="card empty-month-bar">
+          <span class="small muted">本月暂无记录</span>
+          ${hasHistoryRecords ? html`<button type="button" class="link-btn" data-switch-range="30d">查看近 30 天 ›</button>` : ""}
+        </div>`
+        : html`<div class="card period-ledger"><div class="kpi-grid">
+          ${kpi("里程", mileage == null ? "—" : km(mileage), mileage == null ? "" : "km", changeTag(mileage, prevMileage, { neutral: true, min: MIN_KM }), "road", mileage == null ? "里程数据不足" : "")}
+          <div id="home-cost-card">${costCard(p, prev)}</div>
+          ${v.has_fuel ? quantityCard(p, "fuel") : ""}
+          ${v.has_elec ? quantityCard(p, "elec") : ""}
+        </div>
+        <details class="audit-fold cost-breakdown"><summary>每公里成本</summary>
+          <div class="kpi-grid">${perKmCard(p, prev, true)}${perKmCard(p, prev, false)}</div>
+        </details></div>`}
+      </section>
+      ${pending}${reminders}
+      <div class="section-title"><span>最近记录</span><a data-link href="/records" class="link-btn">全部</a></div>
+      ${d.recent.length ? html`<div class="card flush list" id="recent">${d.recent.map((it) => itemRow(it))}</div>`
+        : html`<div class="card">${emptyState({ ico: "list", title: "还没有记录", text: editable ? "点「＋」记第一笔" : "" })}</div>`}
       ${history ? html`<div class="home-side stack">${history}</div>` : ""}
     </div>
   `);
@@ -368,7 +367,7 @@ export function heroCard(v, d) {
     const end = x.end_ts || x.to_ts;
     const meta = [end && `截至 ${fmtDate(end)}`, rangeText(x, unit)].filter(Boolean).join(" · ");
     body = html`<div class="hero-main-row"><div>${bigNum(x.per100, x.stocks_known === false ? (key === "elec" ? "购电量折算" : "购油量折算") : label, unit, key, x.quality)}
-      ${meta ? html`<p class="hero-scope">${meta}</p>` : ""}</div>${microSpark(key, 96, 34)}</div>`;
+      ${meta ? html`<p class="hero-scope">${meta}</p>` : ""}</div>${microSpark(key, 144, 42)}</div>`;
     const tips = sources.map(([k, lbl]) => {
       const s = scopeText(L[k]);
       return s ? `${lbl}：${s}` : "";
@@ -429,7 +428,7 @@ export function heroCard(v, d) {
       <div class="latest-electric"><span class="grow"><b>历史折合油耗 ${num(c.equiv_per100)}</b> L/100 km ${qTag(c.quality)}
       <small>截至 ${fmtDate(c.end_ts)} · 后续 ${km(c.uncovered_km)} km 未计入</small></span></div>` : body}
     ${!electricFirst && foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
-    ${independent && !electricFirst ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km <small>截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</small></span>${microSpark("elec", 76, 26)}</div>` : ""}
+    ${independent && !electricFirst ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km <small>截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</small></span>${microSpark("elec", 144, 42)}</div>` : ""}
     ${tipText || L.ledger_fuel_range || t ? html`<div class="card-fold-bar">
       <details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
       ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}
