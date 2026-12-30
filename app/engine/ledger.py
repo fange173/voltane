@@ -15,7 +15,7 @@ from typing import Optional
 from app.engine.calibration import Calibration, calibration_history
 from app.engine.form_context import FormReadings
 from app.engine.statements import inventory_overlaps, summary_diffs
-from app.engine.types import Level, Mark, Rec, Segment, Summary, VehicleParams, worse
+from app.engine.types import IDLE_MIN_DAYS, Level, Mark, Rec, Segment, Summary, VehicleParams, worse
 
 # 里程小于该值的段视为静置
 IDLE_KM = 1.0
@@ -30,7 +30,6 @@ PARKED_KM_PER_DAY = 2.0
 # 估算标成静置的段的行驶部分：参考最近多少段正常行驶段的中位数
 DRIVE_BASE_SEGS = 20
 # 静置耗电异常：段至少半天、日均耗电至少 0.3 kWh 才判断
-IDLE_MIN_DAYS = 0.5
 IDLE_MIN_KWH_DAY = 0.3
 # 补录估算数量的相对误差
 EST_QTY_ERR = 0.05
@@ -199,12 +198,13 @@ def elec_levels(r: Rec, p: VehicleParams, k: Optional[float]) -> tuple:
     if r.charge_full and r.soc_after is not None and "soc_after" in est and k:
         after = Level(r.soc_after * k, k, "exact")
     if after is None and before is not None and kwh is not None:
-        after = Level(before.value + kwh, before.err, kwh_conf or before.conf)
+        after = Level(before.value + kwh, before.err, kwh_conf or before.conf, from_charge_quantity=True)
     if after is None and r.charge_full:
         # 老导入只有“到上限”没有当时读数，不用车辆今天的上限补造绝对 SOC。
         after = Level(0.0, 0.0, "exact", stock_reference=(r.soc_after,))
     if after is not None and kwh is not None and (before is None or (r.charge_full and not kwh_conf)):
-        before = Level(after.value - kwh, after.err, kwh_conf or after.conf, after.stock_reference)
+        before = Level(after.value - kwh, after.err, kwh_conf or after.conf, after.stock_reference,
+                       from_charge_quantity=True)
     return before, after
 
 
@@ -503,6 +503,20 @@ def _elec_segments(points, p: VehicleParams) -> list[Segment]:
         seg = _make_segment(points, a, b, "elec", sp)
         if 0 <= points[b].odo - points[a].odo < IDLE_KM:
             seg.kind = "idle"
+            start, end = points[a], points[b]
+            r = end.rec
+            start_level, end_level = start.elec[1], end.elec[0]
+            if start_level.from_charge_quantity or end_level.from_charge_quantity:
+                seg.idle_soc_required = True
+                start_field = "soc_after" if start.rec.kind == "charge" else "soc_before"
+                start_soc = getattr(start.rec, start_field)
+                if (sp.amount is not None and end.k and start_soc is not None
+                        and start_field not in start.rec.estimated_fields
+                        and r.soc_before is not None and "soc_before" not in r.estimated_fields):
+                    # 对账仍用桩表，停车归因将两次实录 SOC 放在同一换算系数下。
+                    added = sp.amount - stock_delta(start, end, "elec")
+                    amount = (start_soc - r.soc_before) * end.k + added
+                    seg.idle_soc = Level(round(amount, 3), 2 * end.k, "measured")
         raw.append(seg)
     # 合并相邻的短行驶段：直接从首段起点到下一段终点重算
     out = []
@@ -644,9 +658,13 @@ def _detect_idle_anomalies(segs: list[Segment]) -> None:
                 or s.distance >= IDLE_KM or s.days < IDLE_MIN_DAYS or s.excluded or s.tag != "normal"):
             continue
         # 低信号的停车段不发布耗电单值，但其上界仍能构成保守基线。
-        low = max(s.amount - (s.err or 0), 0) / s.days
-        upper = max(s.amount + (s.err or 0), 0) / s.days
-        if s.valid and len(history) >= ANOMALY_MIN_BASE:
+        if s.idle_soc_required and s.idle_soc is None:
+            continue
+        amount = s.idle_soc.value if s.idle_soc_required else s.amount
+        err = s.idle_soc.err if s.idle_soc_required else s.err or 0
+        low = max(amount - err, 0) / s.days
+        upper = max(amount + err, 0) / s.days
+        if s.attributed_idle is not None and len(history) >= ANOMALY_MIN_BASE:
             base = median(history[-20:])
             if low >= max(base * ANOMALY_HIGH, IDLE_MIN_KWH_DAY) and low > base:
                 s.anomaly = "idle_high"

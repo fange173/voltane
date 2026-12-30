@@ -57,7 +57,7 @@ def pending_items(db: Session, v: Vehicle, user: User, led: Optional[Ledger] = N
             if key in dismissed:
                 continue
             if s.anomaly == "idle_high":
-                value = f"日均 {fmt_num(s.amount / s.days)} kWh"
+                value = f"日均 {fmt_num(s.idle_per_day)} kWh"
             elif energy == "combined":
                 value = f"折合 {fmt_num(equiv_per100(s, led.params.kwh_per_l))} L/100km"
             else:
@@ -169,8 +169,7 @@ def _level_text(p: Point, energy: str, side: int, led: Ledger, v: Optional[Vehic
         return "历史上限（相对基准）" if side else f"历史上限 − {fmt_num(r.charge_kwh)}kWh"
     if k:
         field = "soc_after" if side and r.kind == "charge" else "soc_before"
-        inferred = (getattr(r, field) is None or field in r.estimated_fields or
-                    (not side and r.charge_full and r.charge_kwh is not None and not qty_estimated(r, "elec")))
+        inferred = lv.from_charge_quantity or getattr(r, field) is None or field in r.estimated_fields
         return f"SOC {fmt_num(lv.value / k, 0)}%" + ("（推算）" if inferred else "")
     return "充满" if side == 1 else f"满 − {fmt_num(r.charge_kwh)}kWh"
 
@@ -222,6 +221,21 @@ def explain(led: Ledger, s: Segment, v: Optional[Vehicle] = None) -> dict:
             "metered": round(metered, 3), "estimated": round(estimated, 3),
             "k_source": b.calib.source if energy == "elec" else None,
         })
+    if s.idle_soc_required and s.status in ("ok", "uncertain", "negative", "net_gain"):
+        attributed = s.attributed_idle
+        if s.idle_soc is None:
+            text = "缺少可对照的实录 SOC，无法确认静置耗电。"
+        else:
+            text = f"按实录 SOC 核算静置，电量变化约 {fmt_num(s.idle_soc.value)} kWh"
+            if attributed is None:
+                text += "，无法确认静置耗电。"
+        if s.idle_balance_conflict:
+            text += "。桩侧对账待确认，本段仅计入静置损耗。"
+        elif s.valid:
+            difference = s.amount - (attributed or 0)
+            if abs(difference) >= 0.005:
+                text += f" {fmt_num(difference)} kWh 单列为停车段对账余量。"
+        parts.append({"energy": "elec", "text": text})
     if s.drive_part is not None:
         u = "L" if s.energy == "fuel" else "kWh"
         prediction = s.distance * s.drive_base100 / 100

@@ -742,3 +742,121 @@ def test_audit_summary_cents_are_additive_across_months():
     for key in ("fuel_cents", "total_cents", "summary_cents", "amortized_cents"):
         assert sorted([jan[key], feb[key]]) == [50, 51]
         assert jan[key] + feb[key] == both[key] == 101
+
+
+@pytest.mark.parametrize(("soc", "expected_idle"), [(22, None), (16, 1.206), (None, None)])
+def test_full_charge_parking_uses_recorded_soc_without_changing_total(monkeypatch, soc, expected_idle):
+    from app.engine.calibration import Calibration
+
+    rows = [
+        snap(1, "2026-11-30T23:19", 2437, soc=22),
+        charge(2, "2026-12-01T00:25", 2437, soc, 100, 16.55, 1325, charge_full=True),
+        snap(3, "2026-12-01T08:00", 2497, soc=42),
+    ]
+    cal = Calibration(0.2009, "learned")
+    monkeypatch.setattr("app.engine.ledger.calibration_history",
+                        lambda params, records: ({r.id: cal for r in records}, cal))
+    led = build_ledger(VehicleParams(**PHEV), rows)
+    s = led.elec_segments[0]
+    assert s.kind == "idle" and s.amount == pytest.approx(0.88, abs=0.001)
+    assert s.attributed_idle == expected_idle
+    assert segment_dict(s)["per_day"] is None
+    assert segment_dict(s)["duration_minutes"] == 66
+    totals = energy_totals(led.elec_segments)
+    assert totals["overall"]["amount"] == 12.53
+    assert totals["overall"]["parking_balance"] == pytest.approx(0.88 - (expected_idle or 0))
+    if expected_idle is None:
+        assert totals["idle"] is None
+    else:
+        assert totals["idle"]["per_day"] is None
+    obs = odo_observations(led, [])
+    per_month = [energy_totals(led.elec_segments, day, day, obs)["overall"]
+                 for day in (date(2026, 11, 30), date(2026, 12, 1))]
+    assert sum(t["net_amount"] for t in per_month) == pytest.approx(12.53, abs=0.011)
+    assert sum(t["parking_balance"] for t in per_month) == pytest.approx(
+        totals["overall"]["parking_balance"], abs=0.001)
+
+
+def test_recent_low_mileage_span_keeps_actual_subsegments(monkeypatch):
+    from app.engine.calibration import Calibration
+
+    rows = [snap(1, "2026-12-12T14:57", 2507, soc=98),
+            snap(2, "2026-12-12T23:10", 2524, soc=64),
+            snap(3, "2026-12-28T11:00", 2579, soc=21)]
+    cal = Calibration(0.2036, "learned")
+    monkeypatch.setattr("app.engine.ledger.calibration_history",
+                        lambda params, records: ({r.id: cal for r in records}, cal))
+    led = build_ledger(VehicleParams(**PHEV), rows)
+    s, = led.elec_segments
+    d = segment_dict(s)
+    assert d["distance"] == 72 and d["per100"] == 21.77 and d["may_include_parking"]
+    assert [part["distance"] for part in d["subsegments"]] == [17, 55]
+    assert sum(part["amount"] for part in d["subsegments"]) == pytest.approx(d["amount"], abs=0.001)
+
+
+@pytest.fixture
+def parking_calibration(monkeypatch):
+    from app.engine.calibration import Calibration
+
+    cal = Calibration(0.2009, "learned")
+    monkeypatch.setattr("app.engine.ledger.calibration_history",
+                        lambda params, records: ({r.id: cal for r in records}, cal))
+
+
+@pytest.mark.parametrize("estimated", [False, True])
+def test_partial_charge_inferred_soc_does_not_count_as_measured_parking(parking_calibration, estimated):
+    from app.insights import explain
+
+    fields = {"charge_kwh"} if estimated else set()
+    rows = [snap(1, "2026-12-05T12:00", 2437, soc=22),
+            charge(2, "2026-12-06T00:25", 2437, None, 80, 12.53, 1000, estimated_fields=fields)]
+    led = build_ledger(VehicleParams(**PHEV), rows)
+    s, = led.elec_segments
+    d = segment_dict(s)
+    assert d["idle_soc_required"] and d["idle_amount"] is None and d["per_day"] is None
+    assert led.points[1].elec[0].from_charge_quantity
+    totals = energy_totals(led.elec_segments)
+    assert totals["idle"] is None
+    if not estimated:
+        assert totals["overall"]["parking_balance"] == 0.878
+    assert "缺少可对照的实录 SOC" in explain(led, s)["parts"][-1]["text"]
+
+
+def test_partial_charge_with_two_recorded_soc_values_keeps_parking_observation(parking_calibration):
+    rows = [snap(1, "2026-12-05T12:00", 2437, soc=22),
+            charge(2, "2026-12-06T00:25", 2437, 16, 80, 12.53, 1000)]
+    s, = build_ledger(VehicleParams(**PHEV), rows).elec_segments
+    assert not s.idle_soc_required
+    assert s.attributed_idle == 1.205
+
+
+@pytest.mark.parametrize(("metered", "status"), [(15, "net_gain"), (15.7, "uncertain")])
+def test_soc_parking_observation_survives_receipt_conflict(parking_calibration, metered, status):
+    from app.insights import explain
+    from app.routers.stats import _energy_segments
+
+    rows = [snap(1, "2026-12-05T12:00", 2437, soc=22),
+            charge(2, "2026-12-06T00:25", 2437, 16, 100, metered, 1000, charge_full=True)]
+    led = build_ledger(VehicleParams(**PHEV), rows)
+    s, = led.elec_segments
+    assert s.status == status and s.idle_balance_conflict
+    totals = energy_totals(led.elec_segments)
+    assert totals["overall"] is None
+    assert totals["idle"]["amount"] == 1.21 and totals["idle"]["balance_conflicts"] == 1
+    assert totals["idle"]["share"] is None
+    groups = _energy_segments(led, date(2026, 12, 1), date(2026, 12, 31), True)["filtered_segments"]
+    assert groups["valid"] == []
+    assert groups["review"] == groups["idle"] and groups["review"][0]["idle_balance_conflict"]
+    assert "桩侧对账待确认" in explain(led, s)["parts"][-1]["text"]
+
+
+def test_merged_segment_exposes_internal_charge_reconciliation(parking_calibration):
+    rows = [snap(1, "2026-12-01", 100, soc=80),
+            charge(2, "2026-12-02", 115, 55, 85, 9, 900),
+            charge(3, "2026-12-03", 150, 50, 80, 8, 800)]
+    s, = build_ledger(VehicleParams(**PHEV), rows).elec_segments
+    d = segment_dict(s)
+    assert d["subsegment_balance"] == round(9 - 30 * 0.2009, 3)
+    assert s.end_adjustment > 0  # 终点补能属于下一段
+    parts_total = sum(p["amount"] for p in d["subsegments"])
+    assert parts_total + d["subsegment_balance"] + d["subsegment_remainder"] == pytest.approx(d["amount"])

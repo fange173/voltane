@@ -100,9 +100,14 @@ class Level:
     conf: str  # exact | measured | estimated
     stock_reference: Optional[tuple] = None  # 无 k 时以各次充电的历史上限为相对基准
 
+    from_charge_quantity: bool = False
+
     @property
     def precise(self) -> bool:
         return self.conf in ("exact", "measured")
+
+
+IDLE_MIN_DAYS = 0.5
 
 
 @dataclass
@@ -137,6 +142,28 @@ class Segment:
     end_adjustment: float = 0.0  # 拼接下一段时，边界实量与表显增量之差
     elec_end_adjustment: float = 0.0  # 综合段的电侧边界差
     end_adjustment_cents: Optional[int] = 0
+    idle_soc: Optional[Level] = None  # 实录 SOC 推出的停车用电及误差，独立于桩侧对账
+    idle_soc_required: bool = False
+
+    @property
+    def attributed_idle(self) -> Optional[float]:
+        if not self.idle_soc_required:
+            return self.idle_amount if self.valid else None
+        if self.status not in ("ok", "uncertain", "negative", "net_gain") or self.idle_soc is None:
+            return None
+        value, err = self.idle_soc.value, self.idle_soc.err
+        return value if value > err + 1e-9 and err <= value * 0.5 + 1e-9 else None
+
+    @property
+    def idle_balance_conflict(self) -> bool:
+        return self.idle_soc_required and self.attributed_idle is not None and not self.valid
+
+    @property
+    def idle_per_day(self) -> Optional[float]:
+        if self.kind != "idle" or self.distance >= 1 or self.days < IDLE_MIN_DAYS:
+            return None
+        amount = self.attributed_idle
+        return round(amount / self.days, 2) if amount is not None else None
 
     @property
     def distance(self) -> float:

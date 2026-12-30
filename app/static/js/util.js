@@ -290,3 +290,10 @@ export function visibleTiming(name, started = 0, current = () => true) {
     performance.measure(key, { start: started, end: performance.now() });
   }));
 }
+
+export function segmentDuration(s) {
+  const minutes = s.duration_minutes ?? Math.round(s.days * 1440);
+  if (minutes >= 1440) return `${num(minutes / 1440, 1)} 天`;
+  if (minutes >= 120) return `${num(minutes / 60, 1)} 小时`;
+  return minutes > 0 ? `${minutes} 分钟` : "不足 1 分钟";
+}

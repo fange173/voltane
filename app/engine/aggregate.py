@@ -10,7 +10,7 @@ from typing import Optional
 
 from app.engine.ledger import COMBINED_SOC_ERR_PCT, EST_QTY_ERR, MAX_REL_ERR, Ledger, addition_error, interval_issue, is_energy_rec, metered_full_cycle, point_added, stock_delta
 from app.engine.statements import allocation, complement
-from app.engine.types import Segment, worse
+from app.engine.types import IDLE_MIN_DAYS, Segment, worse
 
 # 粗略口径至少需要的里程
 ROUGH_MIN_KM = 100.0
@@ -186,8 +186,8 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
     drive = [0.0, 0.0, "A", 0.0, 0]
     idle = [0.0, 0.0, "A", 0.0, 0]
     allv = [0.0, 0.0, "A", 0.0, 0]
-    idle_days = measured_idle = estimated_idle = 0.0
-    unresolved_idle = 0
+    idle_days = daily_idle = measured_idle = estimated_idle = parking_balance = 0.0
+    unresolved_idle = idle_balance_conflicts = 0
     mono = _mono(obs) if obs else None
 
     def add(t, amount, dist, quality, err):
@@ -198,22 +198,31 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
         t[4] += 1
 
     for s in segs:
-        if s.status != "ok" or s.amount is None:
+        if not s.valid and not s.idle_balance_conflict:
             continue
         f_km, f_t = _fracs(s, d0, d1, mono)
         if f_km <= 0 and f_t <= 0:
             continue
         if s.kind == "idle":
             unresolved_idle += s.idle_capped
+            idle_balance_conflicts += s.idle_balance_conflict
             part = s.drive_part or 0.0
             f_drive = f_km if s.distance >= 1 else f_t
-            add(allv, part * f_drive + s.idle_amount * f_t, s.distance * f_drive, s.quality, (s.err or 0) * f_t)
-            add(idle, s.idle_amount * f_t, 0.0, s.quality, (s.err or 0) * f_t)
-            if s.distance < 1 and s.days > 0:
-                idle_days += s.days * f_t
-                measured_idle += s.idle_amount * f_t
-            else:
-                estimated_idle += s.idle_amount * f_t
+            attributed = s.attributed_idle
+            if s.valid:
+                add(allv, part * f_drive + s.idle_amount * f_t, s.distance * f_drive, s.quality, (s.err or 0) * f_t)
+                if s.idle_soc_required:
+                    parking_balance += (s.amount - (attributed or 0)) * f_t
+            if attributed is not None:
+                err = s.idle_soc.err if s.idle_soc_required else s.err or 0
+                add(idle, attributed * f_t, 0.0, s.quality, err * f_t)
+                if s.distance < 1:
+                    measured_idle += attributed * f_t
+                    if s.days >= IDLE_MIN_DAYS:
+                        daily_idle += attributed * f_t
+                        idle_days += s.days * f_t
+                else:
+                    estimated_idle += attributed * f_t
             if s.drive_part is not None and not s.excluded and f_km > 0:
                 add(drive, part * f_km, s.distance * f_km, worse(s.quality, "B"), 0.0)
             continue
@@ -242,15 +251,21 @@ def energy_totals(segs: list[Segment], d0: Optional[date] = None, d1: Optional[d
         out[name] = _pack(t[0], t[1], t[2], t[3]) if t[4] or reconciliation[name] else None
         if out[name] is not None:
             out[name]["reconciliation"] = round(reconciliation[name], 3)
+            if name == "overall" and abs(parking_balance) >= 0.0005:
+                out[name]["parking_balance"] = round(parking_balance, 3)
+    net_overall = allv[0] + reconciliation["overall"]
     out["idle"] = (
         {
             "amount": round(idle[0], 2),
             "days": round(idle_days, 1),
-            "per_day": round(measured_idle / idle_days, 2) if idle_days > 0 else None,
+            "per_day": round(daily_idle / idle_days, 2) if idle_days > 0 else None,
             "measured_amount": round(measured_idle, 2),
             "estimated_amount": round(estimated_idle, 2),
             "unresolved_count": unresolved_idle,
-            "share": round(idle[0] / allv[0], 3) if allv[0] > 0 and not unresolved_idle else None,
+            "balance_conflicts": idle_balance_conflicts,
+            "share": (round(idle[0] / net_overall, 3)
+                      if 0 < net_overall and idle[0] <= net_overall and not (unresolved_idle or idle_balance_conflicts)
+                      else None),
             "count": idle[4],
         }
         if idle[4]
@@ -395,9 +410,13 @@ def segment_dict(s: Segment, kwh_per_l: float = 8.9) -> dict:
         "err": s.err,
         "per100": round(s.per100, 2) if s.per100 is not None else None,
         "err100": round(s.err / s.distance * 100, 2) if (s.err and s.distance >= 1) else None,
-        "per_day": round(s.idle_amount / s.days, 2) if (s.valid and s.kind == "idle" and s.distance < 1 and s.days > 0) else None,
+        "per_day": s.idle_per_day,
+        "idle_soc_required": s.idle_soc_required,
+        "idle_balance_conflict": s.idle_balance_conflict,
+        "duration_minutes": round(s.days * 1440),
+        "may_include_parking": s.energy == "elec" and s.kind != "idle" and s.days >= 2 and s.distance <= 5 * s.days,
         "anchor": s.anchor,
-        "idle_amount": round(s.idle_amount, 2) if (s.kind == "idle" and s.amount is not None) else None,
+        "idle_amount": round(s.attributed_idle, 2) if s.kind == "idle" and s.attributed_idle is not None else None,
         "drive_part": round(s.drive_part, 2) if s.drive_part is not None else None,
         "idle_capped": s.idle_capped,
         "drive_base100": round(s.drive_base100, 2) if s.drive_base100 is not None else None,
@@ -411,6 +430,17 @@ def segment_dict(s: Segment, kwh_per_l: float = 8.9) -> dict:
         "cost_per_km": round(s.cost_cents / 100 / s.distance, 3) if (s.cost_cents is not None and s.distance >= 1) else None,
         "record_ids": s.record_ids,
     }
+    if s.subsegments:
+        d["subsegments"] = [
+            {"start_ts": p.start_ts.isoformat(timespec="minutes"), "end_ts": p.end_ts.isoformat(timespec="minutes"),
+             "distance": p.distance, "amount": p.amount, "per100": round(p.per100, 2) if p.per100 is not None else None}
+            for p in s.subsegments
+        ]
+        # 父段重算会包含中间补能差，也可能改用满到满的桩表口径。
+        balance = round(sum(p.end_adjustment for p in s.subsegments[:-1]), 3)
+        remainder = round(s.amount - sum(p.amount for p in s.subsegments) - balance, 3)
+        d["subsegment_balance"] = balance
+        d["subsegment_remainder"] = remainder
     if s.energy == "combined":
         dist = s.distance
         d["elec_kwh"] = s.elec_kwh

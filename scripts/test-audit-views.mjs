@@ -114,9 +114,11 @@ test('首页区分历史综合、独立近期值、未覆盖里程和无法定�
     ledger_fuel_range: { distance: 730, low100: 0, high100: 1.64 }
   }}));
   assert.match(hero, /截至 (?:2025-)?10-23/);  // 跨年日期会带年份
-  for (const text of ['历史折合油耗', '后续 730 km 未计入', '独立电耗 17.32', '0–1.64 L/100km']) {
+  for (const text of ['历史折合油耗', '后续 730 km 未计入', '近期独立电耗', '0–1.64 L/100km']) {
     assert.ok(hero.includes(text), text);
   }
+  assert.match(hero, /class="big-val num">17\.32<\/strong>/);
+  assert.ok(hero.indexOf('17.32') < hero.indexOf('历史折合油耗'));
   const history = String(historyCard(v, { days: 60, elec: { per100: 20.3, distance: 2458, added: 499.04,
                                                             stocks_known: false, stock_delta: null } }));
   assert.match(history, /购电量折算（非行驶电耗）/);
@@ -167,4 +169,30 @@ test("日历只将明确的零金额显示为免费，保留部分实付和附�
   assert.equal(total(0, { ...row, kind:"snapshot" }), "");
   assert.equal(total(500, { ...row, extra_fee_cents:500 }), "已知 ¥5.00，1 笔未填");
   assert.equal(total(0, row, { type:"expense", amount_cents:0 }), "已知 ¥0.00，1 笔未填");
+});
+
+test("分段详情同时展示SOC静置观测与桩侧待确认，并公开子段对账差", async () => {
+  const { detailHtml } = await import("../app/static/js/records.js");
+  const record = { kind: "charge", occurred_at: "2026-12-06", charge_kwh: 15 };
+  const span = { energy: "elec", start_id: 1, end_id: 2, days: 0.52, distance: 0, kind: "idle",
+    status: "net_gain", amount: -0.67, idle_soc_required: true, idle_balance_conflict: true,
+    idle_amount: 1.21, per_day: 2.33 };
+  const conflict = String(detailHtml({ ...record, segments: [span] }, null));
+  assert.match(conflict, /桩侧对账待确认/);
+  assert.match(conflict, /1\.21 <small>kWh/);
+  assert.match(conflict, /本段仅计入静置损耗/);
+
+  const merged = String(detailHtml({ ...record, segments: [{
+    energy: "elec", kind: "drive", status: "ok", distance: 50, amount: 15, per100: 30,
+    subsegment_balance: 3, subsegment_remainder: 0,
+    subsegments: [
+      { start_ts: "2026-12-01T00:00", end_ts: "2026-12-02T00:00", distance: 15, amount: 5 },
+      { start_ts: "2026-12-02T00:00", end_ts: "2026-12-03T00:00", distance: 35, amount: 7 },
+    ],
+  }] }, null));
+  assert.match(merged, /15 km · 5 kWh/);
+  assert.match(merged, /35 km · 7 kWh/);
+  assert.match(merged, /补能对账差额 3 kWh/);
+  assert.match(merged, /合并用电 15 kWh/);
+  assert.doesNotMatch(merged, /合并重算差额/);
 });

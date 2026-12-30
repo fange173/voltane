@@ -17,7 +17,7 @@ import {
   state,
 } from "./state.js";
 import { avatar, confirmDialog, emptyState, helpTip, qTag, sheet, skeleton, toast, toastError } from "./ui.js";
-import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, visibleTiming } from "./util.js";
+import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, segmentDuration, visibleTiming } from "./util.js";
 
 import { bindRows as bindListRows, itemIcon, itemRow, itemTitle } from "./list-rows.js";
 export { itemIcon, itemRow, itemTitle };
@@ -459,7 +459,7 @@ export function detailHtml(d, v, focusSegment = null) {
 
 /** 综合段和同区间的油段重复时只显示综合段，并过滤掉无意义的 0 耗电静置段。 */
 export function dedupeSegments(segs) {
-  const displayed = segs.filter((s) => s.kind !== "idle" || s.status !== "ok" || s.anomaly || s.idle_capped ||
+  const displayed = segs.filter((s) => s.kind !== "idle" || s.status !== "ok" || s.anomaly || s.idle_capped || s.idle_soc_required ||
     (s.idle_amount ?? s.amount ?? 0) > 0.05 || (s.energy === "combined" && s.elec_kwh > 0.05));
   const comb = displayed.filter((s) => s.energy === "combined" && s.status === "ok" &&
     (s.kind === "idle" ? s.elec_kwh != null : s.per100 != null && s.elec_per100 != null));
@@ -477,14 +477,16 @@ function segmentCard(s, d, v, { focused = false } = {}) {
   const uncertain = s.energy === "elec" ? "不确定：SOC 变化不足或估算误差过大" :
     s.energy === "fuel" && s.err != null && s.amount != null && Math.abs(s.amount) <= s.err
       ? "油量变化未超过油表分辨率" : "误差过大或未知，不显示单值";
-  const idleSub = s.per_day != null
-    ? `${num(s.days, 1)} 天 · ${num(s.per_day)} ${unit}/天${isComb && s.elec_kwh != null && s.days > 0 ? ` · ${num(s.elec_kwh / s.days)} kWh/天` : ""}`
-    : s.drive_part != null
-      ? (s.days > 0 ? `${num(s.days, 1)} 天 · 拆分估算` : "拆分估算")
-      : s.distance >= 1
-        ? "含行驶里程，整段计静置"
-        : "估算 · 停车时长未知";
-  const head = s.status !== "ok"
+  const duration = segmentDuration(s);
+  const idleSub = [duration,
+    s.per_day != null && `${num(s.per_day)} ${unit}/天`,
+    s.drive_part != null ? "拆分估算" : s.distance >= 1 ? "含行驶里程，整段计静置" : "",
+  ].filter(Boolean).join(" · ");
+  const idleUnverified = s.idle_soc_required && s.idle_amount == null &&
+    ["ok", "uncertain", "negative", "net_gain"].includes(s.status);
+  const hasIdleReading = s.idle_soc_required && s.idle_amount != null;
+  const head = idleUnverified ? html`<span class="badge warn">静置耗电待确认</span><span class="muted small">${duration}</span>`
+    : s.status !== "ok" && !hasIdleReading
     ? html`<span class="badge warn">${{ missed: "有漏记，未计算", negative: "数据异常（消耗为负）", net_gain: "电量净回升，来源待确认（不推定漏充）", odo_conflict: "里程序列冲突，不计算", incomplete: "期间有汇总补能，不单独计算", uncertain }[s.status] || "无法计算"}</span>`
     : s.kind === "idle"
       ? html`<b class="num seg-big">${s.idle_capped ? "不可分辨" : num(s.idle_amount ?? s.amount)} <small>${s.idle_capped ? "静置余量" : unit}</small></b>
@@ -494,6 +496,10 @@ function segmentCard(s, d, v, { focused = false } = {}) {
         ? html`<b class="num seg-big fuel-c">${num(s.per100)} <small>L</small></b><b class="num seg-big elec-c">${s.elec_per100 != null ? num(s.elec_per100) : "–"} <small>kWh</small></b><span class="muted small">/100km</span>`
         : html`<b class="num seg-big ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${num(s.per100)} <small>${unit}/100km</small></b>${qTag(s.quality, s.err100)}`;
   const parts = s.explain?.parts || [];
+  const children = s.subsegments || [];
+  const childBalance = s.subsegment_balance || 0;
+  const childRemainder = s.subsegment_remainder || 0;
+  const childDigits = childBalance || childRemainder ? 3 : 2;
   const formula = parts.map((p) => {
     const evidence = p.metered != null ? html`<div class="tiny muted">区间内实录 ${num(p.metered)} ${p.unit || "kWh"} · 推算 ${num(p.estimated)} ${p.unit || "kWh"}</div>` : "";
     if (p.text) return html`<div>${p.text}</div>${evidence}`;
@@ -506,10 +512,18 @@ function segmentCard(s, d, v, { focused = false } = {}) {
   return html`<div class="card seg-card ${s.energy}${focused ? " focused" : ""}">
     <div class="row between"><span class="card-title">${title}</span><span class="tiny muted">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} · ${km(s.distance)} km</span></div>
     <div class="row wrap seg-head">${head}${s.anomaly ? html`<span class="badge warn">${{ high: "偏高", low: "偏低", parked: "疑似停放耗电", idle_high: "停车耗电偏高" }[s.anomaly]}</span>` : ""}</div>
+    ${s.idle_balance_conflict ? html`<p class="tiny muted"><span class="badge warn">桩侧对账待确认</span> 本段仅计入静置损耗</p>` : ""}
     ${isComb && s.status === "ok" ? html`<div class="row wrap tiny muted" style="gap:12px">
       ${s.cost_per_km != null ? html`<span>每公里 ¥${fixed(s.cost_per_km)}</span>` : ""}
       ${s.equiv_per100 != null ? html`<span>等效油耗 ${num(s.equiv_per100)} L</span>` : ""}
       ${s.elec_share != null ? html`<span>电能占比 ${num(s.elec_share * 100, 0)}%</span>` : ""}</div>` : ""}
+    ${s.may_include_parking ? html`<p class="tiny muted">${duration} · 可能含停车耗电</p>` : ""}
+    ${children.length ? html`<details class="audit-fold"><summary>查看合并前的 ${children.length} 个子段</summary>
+      <ul class="small muted">${children.map((p) => html`<li>${p.start_ts.slice(5).replace("T", " ")} → ${p.end_ts.slice(5).replace("T", " ")}<br>
+        ${km(p.distance)} km · ${num(p.amount, childDigits)} kWh${p.per100 != null ? ` · ${num(p.per100)} kWh/100km` : ""}</li>`)}
+        ${childBalance ? html`<li>补能对账差额 ${num(childBalance, 3)} kWh</li>` : ""}
+        ${childRemainder ? html`<li>合并重算差额 ${num(childRemainder, 3)} kWh</li>` : ""}
+      </ul>${childDigits === 3 ? html`<p class="small muted">合并用电 ${num(s.amount, 3)} kWh</p>` : ""}</details>` : ""}
     ${parts.length ? html`<details class="audit-fold" ${focused ? "open" : ""}><summary>计算依据</summary><div class="formula">${formula}${s.kind === "idle" ? "" : html`<div>÷ ${km(s.distance)} km × 100</div>`}</div></details>` : ""}
     ${canMark ? html`<div class="seg-marks" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
       <span class="tiny muted">标记这段的用车场景</span>

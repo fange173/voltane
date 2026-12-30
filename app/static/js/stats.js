@@ -6,7 +6,7 @@ import { listen, onLeave, resetView, setNav, setTitle, view } from "./shell.js";
 import { CHARGE_LABEL, EXPENSE_LABEL, SEGMENT_TAGS, currentVehicle, forgetVehicle, gradeLabel, pref, savePref, state } from "./state.js";
 import { bindRows, itemRow, showDetail as openDetail } from "./list-rows.js";
 import { HELP_CPK, MIN_CENTS, MIN_KM, bindSegmented, changeTag, emptyState, helpTip, qTag, skeleton } from "./ui.js";
-import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, todayISO } from "./util.js";
+import { $, $$, api, esc, fixed, fmtDate, html, km, money, num, raw, segmentDuration, todayISO } from "./util.js";
 
 const TABS = [["energy", "能耗"], ["cost", "花费"], ["mileage", "里程"], ["calendar", "日历"]];
 const CAT_COLOR = { fuel: "fuel", elec: "elec", maintenance: "expense", insurance: "brand", other: "snapshot" };
@@ -129,6 +129,8 @@ function renderEnergyTab(body, v, rk, d) {
       ${v.has_elec ? idleKpi(tot.elec?.idle) : ""}
     </div>
     ${sharedDelta ? html`<p class="tiny muted">行驶和综合电耗均含补能对账差额 ${num(tot.elec.drive.reconciliation)} kWh</p>` : ""}
+    ${tot.elec?.overall?.parking_balance ? html`<p class="tiny muted">综合电耗含停车段对账余量 ${num(tot.elec.overall.parking_balance)} kWh，静置损耗未计这部分</p>` : ""}
+    ${tot.elec?.idle?.balance_conflicts ? html`<p class="tiny muted">${tot.elec.idle.balance_conflicts} 段桩侧对账待确认，实录 SOC 观测仅计入静置损耗</p>` : ""}
     <nav class="stats-jumps" aria-label="能耗章节"><button type="button" class="jump-chip" data-jump="${v.has_fuel ? 'c-fuel' : 'c-elec'}">看趋势</button><button type="button" class="jump-chip" data-jump="seg-list">查分段</button>${d.charging ? html`<button type="button" class="jump-chip" data-jump="charge-calibration">充电校准</button>` : ""}</nav>
     ${v.has_fuel ? html`<div class="card chart-card"><div class="card-head"><span class="card-title"><i class="lg-dot fuel"></i>油耗趋势${helpTip("空心点表示估算段", "油耗趋势说明")}</span><span class="card-sub">${fuelT.length} 段 · L/100km</span></div>
       <div id="c-fuel" class="${fuelT.length < 2 ? "" : "chart-box"}"></div></div>` : ""}
@@ -142,7 +144,11 @@ function renderEnergyTab(body, v, rk, d) {
           <span class="rec-sub">${s.cost_per_km != null ? `¥${fixed(s.cost_per_km)}/km · ` : ""}${s.equiv_per100 != null ? `等效 ${num(s.equiv_per100)} L/100km · ` : ""}${s.elec_share != null ? `电能 ${num(s.elec_share * 100, 0)}%` : ""}</span></span>
         <span class="rec-right"><b class="num fuel-c">${num(s.per100)} L/100km</b><b class="num elec-c tiny">${s.elec_per100 != null ? num(s.elec_per100) + " kWh/100km" : "–"}</b></span></button>`)}</div>` : ""}
     <div class="section-title"><span>能耗分段</span><span class="tiny">点击可查看算式、标记场景或排除</span></div>
+    ${rangeSeg("seg-filter", "all", [["all", "全部"], ["valid", "有效分段"], ["idle", "静置"], ["review", "待确认"]])}
     <div class="card flush list" id="seg-list">${segList(v, d)}</div>`);
+  bindSegmented($("#seg-filter", body), (filter) => {
+    $("#seg-list", body).innerHTML = String(html`${segList(v, d, filter)}`);
+  });
   $(".stats-jumps", body).onclick = e => {
     const id = e.target.closest("[data-jump]")?.dataset.jump;
     if (!id) return;
@@ -175,16 +181,17 @@ function renderEnergyTab(body, v, rk, d) {
       $("#c-soc", body).innerHTML = `<div class="chart-empty" style="height:156px">充电时填上开始电量，这里会显示你习惯在多少电量时充电</div>`;
     }
   }
-  body.querySelectorAll(".seg-row").forEach((b) => b.addEventListener("click", () => {
-    if (!b.dataset.end) return;
+  body.onclick = (event) => {
+    const b = event.target.closest(".seg-row");
+    if (!b?.dataset.end) return;
     openDetail("record", +b.dataset.end, {
       focusSegment: { energy: b.dataset.energy, start_id: +b.dataset.start, end_id: +b.dataset.end },
     });
-  }));
+  };
 }
 
 const HELP = {
-  drive: "只算开车时的能耗：不含静置段，也不含你勾了「不计入行驶能耗」的段。有实测分段优先按各段归期；跨月行驶段按里程、静置按时间分摊。",
+  drive: "只算开车时的能耗：不含静置段，也不含你勾了「不计入行驶能耗」的段。有效短段仍计入行驶汇总。趋势仅显示达到最短里程的分段。有实测分段优先按各段归期；跨月行驶段按里程、静置按时间分摊。",
   overall: "所有段合计的用电 ÷ 里程，包括停着时的耗电（哨兵、空调等），反映实际花掉的电。",
   idle: "停车期间掉的电。里程几乎没动的段直接算静置。标成「哨兵/静置」且有行驶里程的段，按平时的行驶电耗估算并扣除行驶用电。缺少行驶基线时，整段用电计为静置。",
 };
@@ -218,13 +225,12 @@ function idleKpi(idle) {
   if (idle?.unresolved_count) parts.push(`${idle.unresolved_count} 段受总量封顶，静置余量不可分辨`);
   if (idle?.share != null) parts.push(`约占总用电 ${num(idle.share * 100, 1)}%`);
   if (idle?.per_day != null && idle.per_day > 0) parts.push(`快照日均 ${num(idle.per_day)} kWh`);
-  if (!estimatedOnly && idle?.estimated_amount > 0) {
-    parts.push(`其中估算 ${num(idle.estimated_amount, 1)} kWh`);
-  }
+  const summary = idle?.estimated_amount > 0
+    ? `其中估算 ${num(idle.estimated_amount, 1)} kWh` : idle?.amount != null ? "按本期静置段统计" : "还没有可用的静置段";
   const label = estimatedOnly ? "估算静置损耗" : "静置损耗";
-  return html`<div class="kpi card"><div class="kpi-label">${raw(icon("gauge", 16))}${label}${helpTip(HELP.idle, "静置损耗说明")}</div>
-    <div class="kpi-value num">${idle?.unresolved_count ? idleQuantity(idle) : idle?.amount != null ? html`${num(idle.amount, 1)}<small>kWh</small>` : "—"}</div>
-    <div class="kpi-foot"><span class="tiny muted">${parts.join(" · ") || (idle?.amount != null ? "按本期静置段统计" : "还没有可用的静置段")}</span></div></div>`;
+  return html`<div class="kpi card"><div class="kpi-label">${raw(icon("gauge", 16))}${label}${helpTip([HELP.idle, ...parts].join(" "), "静置损耗说明")}</div>
+    <div class="kpi-value num">${idle?.unresolved_count && !idle.amount ? "不可分辨" : idle?.amount != null ? html`${idle.estimated_amount > 0 || idle.unresolved_count ? "约 " : ""}${num(idle.amount, 1)}<small>kWh</small>` : "—"}</div>
+    <div class="kpi-foot"><span class="tiny muted">${summary}</span></div></div>`;
 }
 
 function calibMetric(label, value, unit, digits) {
@@ -247,8 +253,12 @@ function chargingBlock(c) {
     </div></div>`;
 }
 
-function segList(v, d) {
-  const all = d.recent_segments ?? [...(d.segments.fuel || []), ...(d.segments.elec || [])].sort((a, b) => (a.end_ts < b.end_ts ? 1 : -1)).slice(0, 40);
+function segList(v, d, filter = "all") {
+  const recent = d.recent_segments ?? [...(d.segments.fuel || []), ...(d.segments.elec || [])].sort((a, b) => (a.end_ts < b.end_ts ? 1 : -1)).slice(0, 40);
+  const usable = (s) => s.status === "ok" && (s.kind !== "idle" || !s.idle_soc_required || s.idle_amount != null);
+  const filters = { valid: (s) => usable(s) && !s.excluded, idle: (s) => s.kind === "idle", review: (s) => !usable(s) || s.anomaly || s.idle_capped };
+  const all = filter === "all" ? recent : d.filtered_segments?.[filter] ?? recent.filter(filters[filter]);
+  if (!all.length && filter !== "all") return emptyState({ ico: "chart", title: "当前范围没有符合条件的分段" });
   const guide = [v.has_fuel && "两次「加满」之间", v.has_elec && "两条带电量的记录之间"].filter(Boolean);
   if (!all.length) return emptyState({ ico: "chart", title: "还没有能耗段", text: `${guide.join("、或")}就是一段` });
   return all.map((s) => {
@@ -256,9 +266,12 @@ function segList(v, d) {
     const unit = `${quantityUnit}/100km`;
     const uncertain = s.energy === "elec" ? "SOC 不足以判定" : s.energy === "fuel" && s.amount != null && Math.abs(s.amount) <= s.err ? "低于油表分辨率" : "误差大或未知";
     const splitIdle = s.status === "ok" && s.kind === "idle" && s.drive_part != null;
-    const val = s.status !== "ok" ? html`<span class="badge warn">${{ missed: "漏记", negative: "异常", net_gain: "净回升·来源待确认", odo_conflict: "里程冲突", incomplete: "含汇总", uncertain }[s.status] || "–"}</span>`
+    const val = s.idle_balance_conflict
+      ? html`<span class="badge warn">桩侧对账待确认</span><span class="tiny muted">静置约 ${num(s.idle_amount)} kWh</span>`
+      : s.idle_soc_required && s.idle_amount == null && ["ok", "uncertain", "negative", "net_gain"].includes(s.status)
+      ? html`<span class="badge warn">静置耗电待确认</span>` : !usable(s) ? html`<span class="badge warn">${{ missed: "漏记", negative: "异常", net_gain: "净回升·来源待确认", odo_conflict: "里程冲突", incomplete: "含汇总", uncertain }[s.status] || "–"}</span>`
       : splitIdle ? html`<b class="num">${s.idle_capped ? "静置不可分辨" : `约 ${num(s.idle_amount)} ${quantityUnit}`}</b><span class="tiny muted">共耗 ${num(s.amount)} ${quantityUnit}</span>`
-      : s.kind === "idle" ? html`<b class="num">共耗 ${num(s.idle_amount ?? s.amount)} ${quantityUnit}</b>` : html`<b class="num ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${num(s.per100)} ${unit}</b>`;
+      : s.kind === "idle" ? html`<b class="num">共耗 ${num(s.idle_amount ?? s.amount)} ${quantityUnit}</b>` : html`<b class="num ${s.energy === "fuel" ? "fuel-c" : "elec-c"}">${s.kind === "short" ? `共耗 ${num(s.amount)} ${quantityUnit}` : `${num(s.per100)} ${unit}`}</b>`;
     const tags = [];
     // 静置段只出一个徽章；只有拆出了行驶部分的段，「不计入行驶能耗」才有意义
     if (s.kind === "idle") tags.push(html`<span class="badge">静置${s.per_day != null ? ` ${num(s.per_day)} ${quantityUnit}/天` : ""}</span>`);
@@ -267,8 +280,8 @@ function segList(v, d) {
     if (s.excluded && (s.kind !== "idle" || s.drive_part != null)) tags.push(html`<span class="badge">已排除</span>`);
     if (s.anomaly) tags.push(html`<span class="badge warn">${{ high: "偏高", low: "偏低", parked: "停放", idle_high: "耗电偏高" }[s.anomaly]}</span>`);
     const subParts = splitIdle
-      ? [`行驶 ${km(s.distance)} km`, s.energy === "fuel" ? "估算静置耗油" : "估算静置耗电", `${num(s.days, 1)} 天`]
-      : [`${km(s.distance)} km`, `${num(s.days, 1)} 天`, s.quality !== "A" ? "估算" : ""];
+      ? [`行驶 ${km(s.distance)} km`, s.energy === "fuel" ? "估算静置耗油" : "估算静置耗电", segmentDuration(s)]
+      : [`${km(s.distance)} km`, segmentDuration(s), s.may_include_parking && s.anomaly !== "parked" ? "可能含停车耗电" : "", s.quality !== "A" ? "估算" : ""];
     return html`<button class="list-item seg-row" data-energy="${s.energy}" data-start="${s.start_id}" data-end="${s.end_id}">
       <span class="ico sm ${s.energy === "fuel" ? "fuel" : "elec"}">${raw(icon(s.energy === "fuel" ? "fuel" : "bolt", 16))}</span>
       <span class="grow"><span class="rec-title">${fmtDate(s.start_ts)} → ${fmtDate(s.end_ts)} ${tags}</span><span class="rec-sub">${subParts.filter(Boolean).join(" · ")}</span></span>

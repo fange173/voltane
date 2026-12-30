@@ -262,16 +262,29 @@ def _energy_segments(led, d0, d1, compact):
 
     def brief(s):
         row = segment_dict(s, led.params.kwh_per_l)
-        for unused in ("record_ids", "start_odo", "end_odo", "drive_base100", "err100", "cost_cents"):
+        for unused in ("record_ids", "start_odo", "end_odo", "drive_base100", "err100", "cost_cents", "subsegments",
+                       "subsegment_balance", "subsegment_remainder"):
             row.pop(unused, None)
         return row
 
     trends = {name: [trend(s) for s in parts[name] if s.status == "ok" and s.kind == "drive"
                      and not s.excluded and s.per100 is not None] for name in ("fuel", "elec")}
     # Reverse the input first to retain the existing list's tie order for the same displayed minute.
-    recent = nlargest(40, reversed(parts["fuel"] + parts["elec"]), key=lambda s: iso(s.end_ts))
+    rows = list(reversed(parts["fuel"] + parts["elec"]))
+
+    def recent(segs):
+        return [brief(s) for s in nlargest(40, segs, key=lambda s: iso(s.end_ts))]
+
+    def usable(s):
+        return s.valid and (s.kind != "idle" or s.attributed_idle is not None)
+
+    filtered = {
+        "valid": recent(s for s in rows if usable(s) and not s.excluded),
+        "idle": recent(s for s in rows if s.kind == "idle"),
+        "review": recent(s for s in rows if not usable(s) or s.anomaly or s.idle_capped),
+    }
     combined = [s for s in parts["combined"] if s.status == "ok"]
-    return {"trends": trends, "recent_segments": [brief(s) for s in recent],
+    return {"trends": trends, "recent_segments": recent(rows), "filtered_segments": filtered,
             "combined_count": len(combined), "segments": {"combined": [brief(s) for s in combined[-12:]]}}
 
 

@@ -246,7 +246,7 @@ function perKmCard(p, prev, energyOnly) {
   const comparable = prev && prev.mileage_known !== false && prev.mileage >= MIN_KM && !prev.energy_cost_missing;
   return kpi(energyOnly ? "每公里补能支出" : "每公里总成本", value == null ? "—" : "¥" + fixed(value), "",
     changeTag(value, comparable ? prev[key] : null), energyOnly ? "coin" : "receipt",
-    costMissing ? `${costMissing} 笔补能金额未填` : energyOnly ? "" : "含摊销", "", energyOnly ? "" : HELP_CPK);
+    costMissing ? `${costMissing} 笔补能金额未填` : energyOnly ? "按当期油电付款计算，可能含尚未消耗的补能" : "含摊销", "", energyOnly ? "" : HELP_CPK);
 }
 
 function costCard(p, prev) {
@@ -410,8 +410,12 @@ export function heroCard(v, d) {
   }
   const t = !hybrid && v.has_elec && L.elec_totals;
   const independent = paired && L.elec?.per100 != null && (L.elec.end_ts || L.elec.to_ts) > c.end_ts;
+  const electricEnd = L.elec?.end_ts || L.elec?.to_ts;
+  const electricFirst = independent && c.uncovered_km > 0 && ["A", "B"].includes(L.elec.quality) &&
+    Date.parse(electricEnd) - Date.parse(c.end_ts) >= 30 * 86400000;
   let title;
-  if (paired) title = c.uncovered_km > 0 ? "历史折合油耗" : "折合油耗";
+  if (electricFirst) title = "近期独立电耗";
+  else if (paired) title = c.uncovered_km > 0 ? "历史折合油耗" : "折合油耗";
   else if (!available.length) title = "能耗数据不足";
   else if (available.length > 1) title = "近期能耗";
   else {
@@ -419,10 +423,13 @@ export function heroCard(v, d) {
     title = L[key].quality === "C" ? `${label}粗估` : `近期${label}`;
   }
   return html`<section class="card hero">
-    <div class="row between"><span class="card-title">${title}</span>${paired ? qTag(c.quality,null,true) : ""}</div>
-    ${body}
-    ${foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
-    ${independent ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km <small>截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</small></span>${microSpark("elec", 76, 26)}</div>` : ""}
+    <div class="row between"><span class="card-title">${title}</span>${paired ? qTag(electricFirst ? L.elec.quality : c.quality, null, true) : ""}</div>
+    ${electricFirst ? html`<div class="hero-reading"><strong class="big-val num">${num(L.elec.per100)}</strong><span>kWh/100 km</span></div>
+      <p class="hero-scope">${[L.elec.segments > 1 && `最近 ${L.elec.segments} 段`, L.elec.distance != null && `覆盖 ${km(L.elec.distance)} km`, `截至 ${fmtDate(electricEnd)}`].filter(Boolean).join(" · ")}</p>
+      <div class="latest-electric"><span class="grow"><b>历史折合油耗 ${num(c.equiv_per100)}</b> L/100 km ${qTag(c.quality)}
+      <small>截至 ${fmtDate(c.end_ts)} · 后续 ${km(c.uncovered_km)} km 未计入</small></span></div>` : body}
+    ${!electricFirst && foot.some(Boolean) ? html`<p class="hero-scope">${foot.filter(Boolean).join(" · ")}</p>` : ""}
+    ${independent && !electricFirst ? html`<div class="latest-electric"><span class="grow"><b>近期独立电耗 ${num(L.elec.per100)}</b> kWh/100 km <small>截至 ${fmtDate(L.elec.end_ts || L.elec.to_ts)} ${qTag(L.elec.quality)}</small></span>${microSpark("elec", 76, 26)}</div>` : ""}
     ${tipText || L.ledger_fuel_range || t ? html`<div class="card-fold-bar">
       <details class="audit-fold"><summary>计算依据</summary><p class="small muted">${tipText}</p>
       ${independent ? html`<p class="small muted">独立电耗：${scopeText(L.elec)}（未与历史油耗合并）</p>` : ""}

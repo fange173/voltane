@@ -549,7 +549,7 @@ def _badges(led) -> dict:
                 continue
             d = {"energy": energy, "per100": round(s.per100, 2) if s.per100 is not None else None,
                  "quality": s.quality, "kind": s.kind, "anomaly": s.anomaly, "tag": s.tag, "excluded": s.excluded,
-                 "per_day": round(s.idle_amount / s.days, 2) if s.kind == "idle" and s.distance < 1 and s.amount is not None and s.days > 0 else None}
+                 "per_day": s.idle_per_day}
             out.setdefault(s.end_id, []).append(d)
     # 综合段只在有异常时出徽章，数值用折合油耗
     for s in led.combined_segments:
